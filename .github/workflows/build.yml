@@ -101,10 +101,16 @@ jobs:
       - name: 릴리스 만들기
         env:
           GH_TOKEN: ${{ github.token }}
+        # GitHub 화면에서 릴리스를 먼저 만들었으면 (태그도 같이 생겨요) 그 릴리스에 파일만 붙여요
         run: |
-          gh release create "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
-            --repo "$GITHUB_REPOSITORY" --title "Side Button Guard $GITHUB_REF_NAME" \
-            --notes "Side-Button-Guard.exe 를 받아서 실행하세요. 자세한 사용법은 README 를 봐 주세요."
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
+              --repo "$GITHUB_REPOSITORY" --title "Side Button Guard $GITHUB_REF_NAME" \
+              --notes "Side-Button-Guard.exe 를 받아서 실행하세요. 자세한 사용법은 README 를 봐 주세요."
+          fi
 
   # Aurora 앱 보관함에 새 버전을 올려요 (Windows 앱).
   # 저장소 Settings → Secrets and variables → Actions 에 AURORA_URL(예: https://주소)과
