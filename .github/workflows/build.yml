@@ -109,6 +109,48 @@ jobs:
           }
           if (Get-ScheduledTask -TaskName 'Side-Button-Guard' -ErrorAction SilentlyContinue) { throw "작업이 생겼어요" }
           Write-Host "거절 통과"
+      # 설정 창을 열고 사이드 버튼·"뒤로" 키를 눌러서 램프 옆의 횟수와 이유가 바뀌는지 봐요.
+      # SendInput 으로 만든 누름은 "다른 프로그램이 만든 누름"이라 파랑(막지 않음)으로 세요.
+      - name: 설정 창 램프
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System; using System.Text; using System.Runtime.InteropServices;
+          public static class U {
+            [StructLayout(LayoutKind.Sequential)] public struct MI { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+            [StructLayout(LayoutKind.Sequential)] public struct KI { public ushort vk, scan; public uint flags, time; public IntPtr extra; public uint pad1, pad2; }
+            [StructLayout(LayoutKind.Explicit)] public struct IN { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MI mi; [FieldOffset(8)] public KI ki; }
+            [DllImport("user32.dll")] static extern uint SendInput(uint n, IN[] i, int size);
+            [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            public static uint X(uint flags) { var a = new IN[1]; a[0].type = 0; a[0].mi.flags = flags; a[0].mi.data = 1; return SendInput(1, a, Marshal.SizeOf(typeof(IN))); }
+            public static uint K(ushort vk, bool up) { var a = new IN[1]; a[0].type = 1; a[0].ki.vk = vk; a[0].ki.flags = up ? 2u : 0u; return SendInput(1, a, Marshal.SizeOf(typeof(IN))); }
+            public static string T(IntPtr h, int id) { var s = new StringBuilder(512); GetWindowText(GetDlgItem(h, id), s, 512); return s.ToString(); }
+          }
+          '@
+          $exe = (Resolve-Path .\Side-Button-Guard.exe).Path
+          $p = Start-Process $exe -PassThru
+          $h = [IntPtr]::Zero
+          for ($i = 0; $i -lt 40 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 250; $p.Refresh(); $h = $p.MainWindowHandle }
+          if ($h -eq [IntPtr]::Zero) { throw "설정 창이 뜨지 않았어요" }
+          [U]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Milliseconds 500
+          Write-Host "처음: 뒤로가기 '$([U]::T($h, 113))' 앞으로가기 '$([U]::T($h, 114))'"
+          [U]::X(0x80) | Out-Null; Start-Sleep -Milliseconds 50; [U]::X(0x100) | Out-Null
+          Start-Sleep -Milliseconds 600
+          $hit = [U]::T($h, 113); $help = [U]::T($h, 107)
+          Write-Host "버튼 뒤: '$hit' / $help"
+          if ($hit -notlike '1*') { Stop-Process $p; throw "뒤로가기 버튼을 눌렀는데 램프 옆 횟수가 그대로예요 ('$hit')" }
+          if ($help -notlike '*다른 프로그램*') { Stop-Process $p; throw "만든 누름의 이유가 보이지 않아요" }
+          [U]::K(0xA6, $false) | Out-Null; Start-Sleep -Milliseconds 50; [U]::K(0xA6, $true) | Out-Null
+          Start-Sleep -Milliseconds 600
+          $hit = [U]::T($h, 113); $help = [U]::T($h, 107)
+          Write-Host "키 뒤: '$hit' / $help"
+          Stop-Process $p
+          if ($hit -notlike '2*') { throw "뒤로 키를 눌렀는데 횟수가 그대로예요 ('$hit')" }
+          if ($help -notlike '*키보드*') { throw "키로 들어온 이유가 보이지 않아요" }
+          Write-Host "램프 통과"
 
   # main 에 올라온 버전(APP_VERSION)의 릴리스가 아직 없으면 태그·릴리스를 만들고 exe 를 붙여요.
   # 버전을 올리지 않은 커밋은 건너뛰어요. GitHub 화면에서 v* 태그(릴리스)를 만들어도 돼요 — 그때는 그 릴리스에 붙여요.

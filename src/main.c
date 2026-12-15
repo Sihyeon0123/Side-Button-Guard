@@ -570,14 +570,19 @@ static const wchar_t *rc_text(DWORD rc) {
 // 창이 열려 있는 동안만 훅을 하나 더 걸어서, 사이드 버튼을 누르면 이름 앞의 불을 켜요.
 // 막지 않고 창에 알리기만 해요 (훅 안에서는 PostMessage 만 — 빨리 끝나야 해요).
 // 빨강(막음)은 창에서 고른 시간으로 따로 계산해요. 저장하기 전에도 시험해 볼 수 있어요.
+// 파랑은 막을 수 없는 누름이에요: 다른 프로그램(G Hub 매크로 등)이 만든 누름, 또는 마우스 버튼이 아니라
+// 키보드의 "뒤로·앞으로" 키로 들어온 누름. 왜 안 막히는지 알 수 있게 도움말 자리에 이유를 보여 줘요.
 
 #define WM_SBG_BTN (WM_APP + 1)
 #define WM_SBG_UPDATE (WM_APP + 2)
+#define WM_SBG_KEY (WM_APP + 3)
+#define BTN_DOWN 2
+#define BTN_INJECTED 4
 static ULONGLONG g_upd_from, g_upd_to; // 저절로 업데이트할 때 (설치된 버전 → 이 exe 의 버전)
-enum { LAMP_OFF, LAMP_PASS, LAMP_DROP };
+enum { LAMP_OFF, LAMP_PASS, LAMP_DROP, LAMP_OTHER };
 
 static HWND g_dlg;
-static HHOOK g_lamp_hook;
+static HHOOK g_lamp_hook, g_key_hook;
 static sbg_btn g_pv[2];  // 0 뒤로가기(XBUTTON1) · 1 앞으로가기(XBUTTON2)
 static int g_lamp[2];
 static unsigned g_hits[2], g_drops[2];
@@ -586,8 +591,19 @@ static LRESULT CALLBACK lamp_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && g_dlg && (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP)) {
         const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
         WORD which = HIWORD(m->mouseData);
-        if (!(m->flags & LLMHF_INJECTED) && (which == XBUTTON1 || which == XBUTTON2))
-            PostMessageW(g_dlg, WM_SBG_BTN, (which == XBUTTON1 ? 0 : 1) | (wp == WM_XBUTTONDOWN ? 2 : 0), (LPARAM)(m->time ? m->time : GetTickCount()));
+        if (which == XBUTTON1 || which == XBUTTON2)
+            PostMessageW(g_dlg, WM_SBG_BTN, (which == XBUTTON1 ? 0 : 1) | (wp == WM_XBUTTONDOWN ? BTN_DOWN : 0) | ((m->flags & LLMHF_INJECTED) ? BTN_INJECTED : 0),
+                         (LPARAM)(m->time ? m->time : GetTickCount()));
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+// 버튼이 키보드의 "브라우저 뒤로·앞으로" 키로 바뀌어 들어오는지 봐요 (G Hub·마우스 메모리에서 버튼을 키로 바꿔 둔 경우)
+static LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_dlg && (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN || wp == WM_KEYUP || wp == WM_SYSKEYUP)) {
+        DWORD vk = ((const KBDLLHOOKSTRUCT *)lp)->vkCode;
+        if (vk == VK_BROWSER_BACK || vk == VK_BROWSER_FORWARD)
+            PostMessageW(g_dlg, WM_SBG_KEY, (vk == VK_BROWSER_BACK ? 0 : 1) | ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) ? BTN_DOWN : 0), 0);
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }
@@ -598,6 +614,10 @@ static void lamp_hook_on(void) {
     if (!n) return;
     if (g_lamp_hook) UnhookWindowsHookEx(g_lamp_hook);
     g_lamp_hook = n;
+    HHOOK k = SetWindowsHookExW(WH_KEYBOARD_LL, key_proc, GetModuleHandleW(NULL), 0);
+    if (!k) return;
+    if (g_key_hook) UnhookWindowsHookEx(g_key_hook);
+    g_key_hook = k;
 }
 
 static void set_lamp(HWND h, int i, int st) {
@@ -614,10 +634,32 @@ static void show_hits(HWND h, int i) {
     SetDlgItemTextW(h, i == 0 ? IDC_BACK_HIT : IDC_FWD_HIT, t);
 }
 
+static void lamp_other(HWND h, int i, BOOL down, const wchar_t *why) {
+    if (down) {
+        g_hits[i]++;
+        KillTimer(h, 10 + i);
+        set_lamp(h, i, LAMP_OTHER);
+        show_hits(h, i);
+        SetDlgItemTextW(h, IDC_HELPTEXT, why);
+    } else if (g_lamp[i] == LAMP_OTHER) {
+        set_lamp(h, i, LAMP_OFF);
+    }
+}
+
+static void on_side_key(HWND h, WPARAM wp) {
+    lamp_other(h, (int)(wp & 1), (wp & BTN_DOWN) != 0,
+               L"파랑: 이 버튼이 마우스 버튼이 아니라 키보드의 \"뒤로·앞으로\" 키로 들어와요. 이렇게 들어오면 막지 못해요. G Hub(또는 마우스 메모리)에서 이 버튼을 기본값으로 되돌려 주세요.");
+}
+
 static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
     int i = (int)(wp & 1);
     uint32_t now = (uint32_t)lp;
-    if (wp & 2) {
+    if (wp & BTN_INJECTED) { // 막기도 이런 누름은 건드리지 않아요 (mouse_proc)
+        lamp_other(h, i, (wp & BTN_DOWN) != 0,
+                   L"파랑: 다른 프로그램(G Hub 매크로 등)이 만든 누름이에요. 이런 누름은 막지 않아요. G Hub 에서 이 버튼의 매크로를 꺼 주세요.");
+        return;
+    }
+    if (wp & BTN_DOWN) {
         DWORD ms = combo_ms(GetDlgItem(h, i == 0 ? IDC_BACK : IDC_FWD));
         g_hits[i]++;
         if (sbg_down(&g_pv[i], now, ms)) {
@@ -635,14 +677,25 @@ static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
     }
 }
 
-static INT_PTR lamp_color(HWND h, HDC dc, HWND ctl) {
-    int id = GetDlgCtrlID(ctl);
-    if (id != IDC_BACK_LAMP && id != IDC_FWD_LAMP) return FALSE;
+// 램프는 원을 직접 그려요 (글자 ●보다 크고 또렷하게, 화면 배율을 따라 커져요)
+static void draw_lamp(const DRAWITEMSTRUCT *d) {
+    int id = (int)d->CtlID;
+    if (id != IDC_BACK_LAMP && id != IDC_FWD_LAMP) return;
     int st = g_lamp[id == IDC_BACK_LAMP ? 0 : 1];
-    (void)h;
-    SetTextColor(dc, st == LAMP_PASS ? RGB(22, 163, 74) : st == LAMP_DROP ? RGB(220, 38, 38) : RGB(160, 160, 160));
-    SetBkMode(dc, TRANSPARENT);
-    return (INT_PTR)GetSysColorBrush(COLOR_3DFACE);
+    COLORREF fill = st == LAMP_PASS ? RGB(22, 163, 74) : st == LAMP_DROP ? RGB(220, 38, 38) : st == LAMP_OTHER ? RGB(37, 99, 235) : RGB(203, 213, 225);
+    COLORREF edge = st == LAMP_PASS ? RGB(21, 128, 61) : st == LAMP_DROP ? RGB(185, 28, 28) : st == LAMP_OTHER ? RGB(29, 78, 216) : RGB(148, 163, 184);
+    RECT r = d->rcItem;
+    FillRect(d->hDC, &r, GetSysColorBrush(COLOR_3DFACE));
+    int w = r.right - r.left, h = r.bottom - r.top, n = (w < h ? w : h) - 2;
+    int x = r.left + (w - n) / 2, y = r.top + (h - n) / 2;
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, n >= 20 ? 2 : 1, edge);
+    HGDIOBJ ob = SelectObject(d->hDC, br), op = SelectObject(d->hDC, pen);
+    Ellipse(d->hDC, x, y, x + n, y + n);
+    SelectObject(d->hDC, ob);
+    SelectObject(d->hDC, op);
+    DeleteObject(br);
+    DeleteObject(pen);
 }
 
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -654,11 +707,9 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowTextW(h, APP_TITLE L" " APP_VERSION);
         SetDlgItemTextW(h, IDC_FWD_LABEL, L"앞으로가기 버튼");
         SetDlgItemTextW(h, IDC_BACK_LABEL, L"뒤로가기 버튼");
-        SetDlgItemTextW(h, IDC_FWD_LAMP, L"●");
-        SetDlgItemTextW(h, IDC_BACK_LAMP, L"●");
         show_hits(h, 0);
         show_hits(h, 1);
-        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 보통 200ms 면 막혀요. 사이드 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음, 고른 시간 기준).");
+        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 보통 200ms 면 막혀요. 사이드 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음 · 파랑 막을 수 없는 누름).");
         SetDlgItemTextW(h, IDC_AUTOSTART, L"로그인할 때 저절로 켜기 (아이콘 없이 조용히, 관리자 권한 창에서도 막아요 · 처음 한 번 관리자 확인)");
         SetDlgItemTextW(h, IDOK, L"저장하고 켜기");
         SetDlgItemTextW(h, IDC_UNINSTALL, L"지우기");
@@ -703,6 +754,9 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SBG_BTN:
         on_side_button(h, wp, lp);
         return TRUE;
+    case WM_SBG_KEY:
+        on_side_key(h, wp);
+        return TRUE;
     case WM_SBG_UPDATE: {
         // 설치할 때와 같은 길이에요: 예전 것을 끄고 바꿔 넣고 다시 켜요. 설정(HKCU)은 건드리지 않아요
         wchar_t *sid = user_sid();
@@ -722,12 +776,14 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         update_status(h, msg);
         return TRUE;
     }
-    case WM_CTLCOLORSTATIC:
-        return lamp_color(h, (HDC)wp, (HWND)lp);
+    case WM_DRAWITEM:
+        draw_lamp((const DRAWITEMSTRUCT *)lp);
+        return TRUE;
     case WM_DESTROY:
         g_dlg = NULL;
         if (g_lamp_hook) UnhookWindowsHookEx(g_lamp_hook);
-        g_lamp_hook = NULL;
+        if (g_key_hook) UnhookWindowsHookEx(g_key_hook);
+        g_lamp_hook = g_key_hook = NULL;
         return FALSE;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
