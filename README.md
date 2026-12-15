@@ -95,6 +95,7 @@ GitHub Actions(`.github/workflows/build.yml`)가 푸시할 때마다 다음을 �
 1. 규칙 시험을 돌리고 exe 를 만들어요.
 2. 진짜 윈도우에서 켜기·끄기, 작업 스케줄러 등록·지우기, 잘못된 값 거절을 시험해요.
 3. `v*` 태그를 올리면 릴리스를 만들어요.
+4. 태그를 올리면 Aurora 앱 보관함에도 Windows 앱으로 올려요. 저장소 시크릿에 `AURORA_URL`(예: `https://주소`)과 `AURORA_KEY`(앱 보관함 API 키, 올리기 권한)가 있어야 하고, 없으면 건너뛰어요. 같은 버전이 이미 있으면 그대로 둬요. 시크릿을 나중에 넣었다면 그 태그의 실행에서 `appstore` 작업만 다시 돌리면 돼요.
 
 ## 파일
 
@@ -104,4 +105,5 @@ GitHub Actions(`.github/workflows/build.yml`)가 푸시할 때마다 다음을 �
 | `src/debounce.h` | 떨림 막기 규칙 (윈도우와 상관없어서 리눅스에서 시험해요) |
 | `tests/test_debounce.c` | 규칙 시험 |
 | `src/app.rc`, `app.manifest`, `app.ico` | 창 모양, 버전 정보, 아이콘 |
+| `src/icon.png` | 앱 보관함에 보내는 아이콘 |
 | `build.sh` | 빌드·시험 |
