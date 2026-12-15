@@ -91,3 +91,86 @@ static inline int sbg_parse_manifest(const char *buf, size_t len, sbg_manifest *
     if (!sbg_line(buf, len, &pos, "sig", &v, &vl) || !sbg_unhex(v, vl, m->sig, 64)) return 0;
     return pos == len; // 뒤에 다른 것이 붙어 있으면 안 돼요
 }
+
+// ---------- Aurora 앱 보관함의 공개 업데이트 응답(JSON)에서 글자 값 하나 꺼내기 ----------
+// 맨 바깥 객체의 key 만 봐요 (notes 같은 글자 안에 "manifest" 가 들어 있어도 속지 않게).
+// 꺼낸 값은 ASCII 만 받아요 (\u 로 온 한글 등은 거절). 성공하면 길이, 없거나 모양이 틀리면 -1.
+
+// j[*i] 의 " 부터 글자 하나를 읽고 *i 를 닫는 " 다음으로 옮겨요. out 이 NULL 이면 건너뛰기만
+static inline int sbg_json_unstr(const char *j, size_t n, size_t *i, char *out, size_t cap) {
+    size_t p = *i + 1, o = 0;
+    while (p < n && j[p] != '"') {
+        unsigned c = (unsigned char)j[p++];
+        if (c < 0x20) return -1;
+        if (c == '\\') {
+            if (p >= n) return -1;
+            char e = j[p++];
+            switch (e) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                if (n - p < 4) return -1;
+                c = 0;
+                for (int k = 0; k < 4; k++) {
+                    char h = j[p++];
+                    c <<= 4;
+                    if (h >= '0' && h <= '9') c |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') c |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') c |= (unsigned)(h - 'A' + 10);
+                    else return -1;
+                }
+                if (c >= 0x80 && out) return -1;
+                break;
+            }
+            default: return -1;
+            }
+        } else if (c >= 0x80 && out) {
+            return -1;
+        }
+        if (out) {
+            if (o + 1 >= cap) return -1;
+            out[o++] = (char)c;
+        }
+    }
+    if (p >= n) return -1;
+    if (out) out[o] = 0;
+    *i = p + 1;
+    return (int)o;
+}
+
+static inline int sbg_json_str(const char *j, size_t n, const char *key, char *out, size_t cap) {
+    int depth = 0;
+    size_t i = 0;
+    while (i < n) {
+        char c = j[i];
+        if (c == '"') {
+            size_t s = i;
+            if (sbg_json_unstr(j, n, &i, NULL, 0) < 0) return -1;
+            size_t q = i;
+            while (q < n && (j[q] == ' ' || j[q] == '\t' || j[q] == '\r' || j[q] == '\n')) q++;
+            if (depth == 1 && q < n && j[q] == ':') { // 맨 바깥의 key
+                char k[32];
+                size_t t = s;
+                int kl = sbg_json_unstr(j, n, &t, k, sizeof k);
+                q++;
+                while (q < n && (j[q] == ' ' || j[q] == '\t' || j[q] == '\r' || j[q] == '\n')) q++;
+                if (kl >= 0 && strcmp(k, key) == 0) {
+                    if (q >= n || j[q] != '"') return -1; // 글자가 아니에요
+                    return sbg_json_unstr(j, n, &q, out, cap);
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') depth++;
+        if (c == '}' || c == ']') depth--;
+        if (depth < 0) return -1;
+        i++;
+    }
+    return -1;
+}

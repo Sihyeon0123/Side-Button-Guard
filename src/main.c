@@ -61,6 +61,13 @@
 // 자동 업데이트를 받는 곳 (이 저장소의 GitHub 릴리스, HTTPS 만)
 #define UPDATE_HOST L"github.com"
 #define UPDATE_REPO L"/Sihyeon0123/Side-Button-Guard"
+// GitHub 에서 받지 못하면 Aurora 앱 보관함의 공개 업데이트로 받아요. 주소는 빌드할 때 넣어요 (Actions 의 AURORA_URL 시크릿).
+// 비어 있으면 GitHub 만 써요. 어디서 받든 서명·SHA-256·파일 버전을 똑같이 확인해요
+#ifndef SBG_AURORA_HOST
+#define SBG_AURORA_HOST L""
+#endif
+#define AURORA_LATEST L"/api/apps/appstore/public/latest?package=side-button-guard"
+#define AURORA_DL_PREFIX "/api/apps/appstore/public/download?t="
 
 #define DEFAULT_BACK_MS 200
 #define DEFAULT_FWD_MS 0
@@ -314,6 +321,7 @@ static int run_guard(void) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     no_throttle();
     reg_set(L"Elevated", is_elevated() ? 1 : 0);
+    reg_set(L"UpdateStage", 0); // 예전 것이 받다가 멈췄어도 막대가 남지 않게
 
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = guard_wnd;
@@ -534,7 +542,7 @@ static void version_text(ULONGLONG v, wchar_t *out, size_t n) {
 
 // ---------- 자동 업데이트 ----------
 
-enum { UPD_NONE, UPD_LATEST, UPD_UPDATED, UPD_NET, UPD_BAD, UPD_NOKEY, UPD_NOTINST, UPD_WRITE, UPD_READY };
+enum { UPD_NONE, UPD_LATEST, UPD_UPDATED, UPD_NET, UPD_BAD, UPD_NOKEY, UPD_NOTINST, UPD_WRITE, UPD_READY, UPD_NOTFOUND };
 
 static BOOL sha256(const BYTE *d, DWORD n, BYTE out[32]) {
     BCRYPT_ALG_HANDLE a;
@@ -577,8 +585,20 @@ static BOOL manifest_ok(const char *buf, size_t len, const BYTE pub[64], sbg_man
     return sbg_parse_manifest(buf, len, m) && sha256((const BYTE *)buf, (DWORD)m->signed_len, h) && ecdsa_ok(pub, h, m->sig);
 }
 
-// https://github.com<path> 를 받아요 (인증서 확인은 윈도우가, 다른 호스트로 넘겨주는 것도 HTTPS 만 따라가요)
-static BYTE *http_get(const wchar_t *path, DWORD max, DWORD *out_len) {
+// 받는 동안 진행률을 적어요 (설정 창이 막대로 보여 줘요). 단계 << 8 | 퍼센트
+enum { STAGE_IDLE, STAGE_CHECK, STAGE_DOWNLOAD, STAGE_INSTALL };
+static void set_stage(DWORD stage, DWORD pct) {
+    static DWORD last = 0xFFFFFFFF;
+    DWORD v = stage << 8 | (pct > 100 ? 100 : pct);
+    if (v != last) {
+        last = v;
+        reg_set(L"UpdateStage", v);
+    }
+}
+
+// https://<host><path> 를 받아요 (인증서 확인은 윈도우가, 다른 호스트로 넘겨주는 것도 HTTPS 만 따라가요).
+// 404 면 *code 에 적어요 (비공개 저장소·없는 파일을 인터넷 문제와 나눠 보려고). prog 면 진행률을 적어요
+static BYTE *http_get(const wchar_t *host, const wchar_t *path, DWORD max, DWORD *out_len, DWORD *out_code, BOOL prog) {
     BYTE *buf = NULL;
     DWORD len = 0;
     BOOL ok = FALSE;
@@ -591,16 +611,19 @@ static BYTE *http_get(const wchar_t *path, DWORD max, DWORD *out_len) {
         proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
         WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof proto);
     }
-    HINTERNET c = WinHttpConnect(s, UPDATE_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET c = WinHttpConnect(s, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
     if (r) {
         DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         WinHttpSetOption(r, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof pol);
     }
     if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, NULL)) {
-        DWORD code = 0, sz = sizeof code;
-        if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX) && code == 200 &&
-            (buf = HeapAlloc(GetProcessHeap(), 0, max + 1))) {
+        DWORD code = 0, sz = sizeof code, total = 0;
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (out_code) *out_code = code;
+        sz = sizeof total;
+        if (!WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &total, &sz, WINHTTP_NO_HEADER_INDEX)) total = 0;
+        if (code == 200 && (buf = HeapAlloc(GetProcessHeap(), 0, max + 1))) {
             ok = TRUE;
             for (;;) {
                 DWORD got = 0;
@@ -615,6 +638,7 @@ static BYTE *http_get(const wchar_t *path, DWORD max, DWORD *out_len) {
                 }
                 if (!got) break;
                 len += got;
+                if (prog && total) set_stage(STAGE_DOWNLOAD, (DWORD)((ULONGLONG)len * 100 / total));
             }
         }
     }
@@ -646,6 +670,43 @@ static DWORD unix_now(void) {
 
 static DWORD pack_ver(ULONGLONG v) { return (DWORD)((v >> 48) << 16 | ((v >> 32) & 0xFF) << 8 | ((v >> 16) & 0xFF)); }
 
+// 서명된 업데이트 정보를 받아요. GitHub 릴리스가 먼저, 안 되면 Aurora 앱 보관함.
+// 서명이 맞는 것만 받아들이고, exe 를 받을 곳(host·path)도 함께 정해요
+// only: 0 둘 다, 1 GitHub 만, 2 Aurora 만 (--update-probe 시험용)
+static DWORD fetch_manifest(const BYTE pub[64], sbg_manifest *m, const wchar_t **host, wchar_t *path, size_t cap, int only) {
+    DWORD ml = 0, code = 0, res = UPD_NET;
+    char *man = only == 2 ? NULL : (char *)http_get(UPDATE_HOST, UPDATE_REPO L"/releases/latest/download/update.txt", 4096, &ml, &code, FALSE);
+    if (man) {
+        BOOL good = manifest_ok(man, ml, pub, m);
+        HeapFree(GetProcessHeap(), 0, man);
+        if (good) {
+            *host = UPDATE_HOST;
+            swprintf(path, cap, UPDATE_REPO L"/releases/download/v%hs/Side-Button-Guard.exe", m->version);
+            return 0;
+        }
+        res = UPD_BAD;
+    } else if (code == 404) {
+        res = UPD_NOTFOUND;
+    }
+    if (!SBG_AURORA_HOST[0] || only == 1) return res;
+    DWORD jl = 0;
+    char *js = (char *)http_get(SBG_AURORA_HOST, AURORA_LATEST, 64 * 1024, &jl, NULL, FALSE);
+    if (!js) return res;
+    char mtext[4097], dl[512];
+    int n = sbg_json_str(js, jl, "manifest", mtext, sizeof mtext), dn = sbg_json_str(js, jl, "download", dl, sizeof dl);
+    HeapFree(GetProcessHeap(), 0, js);
+    if (n <= 0 || dn <= 0) return res == UPD_NET ? UPD_NOTFOUND : res;
+    // 받을 주소는 정해진 모양만 (다른 경로·호스트로 가지 않게)
+    size_t pl = sizeof AURORA_DL_PREFIX - 1;
+    if ((size_t)dn <= pl || strncmp(dl, AURORA_DL_PREFIX, pl) != 0) return UPD_BAD;
+    for (int i = (int)pl; i < dn; i++)
+        if (!strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%-_.~", dl[i])) return UPD_BAD;
+    if (!manifest_ok(mtext, (size_t)n, pub, m)) return UPD_BAD;
+    *host = SBG_AURORA_HOST;
+    swprintf(path, cap, L"%hs", dl);
+    return 0;
+}
+
 // 한 번 확인하고, 새 버전이면 설치 폴더에 update.new 를 만들어 둬요 (바꿔 넣기는 막기 창의 스레드에서)
 static DWORD update_once(void) {
     BYTE pub[64];
@@ -653,24 +714,21 @@ static DWORD update_once(void) {
     wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], neu[MAX_PATH], old[MAX_PATH];
     update_paths(dir, exe, neu, old);
     if (!self_path(self, MAX_PATH) || _wcsicmp(self, exe) != 0) return UPD_NOTINST; // 설치된 exe 만 스스로 바꿔요
-    DWORD ml = 0, el = 0;
-    char *man = (char *)http_get(UPDATE_REPO L"/releases/latest/download/update.txt", 4096, &ml);
-    if (!man) return UPD_NET;
+    set_stage(STAGE_CHECK, 0);
     sbg_manifest m;
-    DWORD res = UPD_BAD;
-    if (!manifest_ok(man, ml, pub, &m)) goto out;
-    if (m.ver <= file_version(self)) { // 같거나 낮은 버전은 받지 않아요 (예전 서명 파일을 다시 내밀어도 되돌아가지 않게)
-        res = UPD_LATEST;
-        goto out;
-    }
-    wchar_t path[200];
-    swprintf(path, 200, UPDATE_REPO L"/releases/download/v%hs/Side-Button-Guard.exe", m.version);
-    BYTE *bin = http_get(path, 16 * 1024 * 1024, &el);
-    if (!bin) {
-        res = UPD_NET;
-        goto out;
-    }
+    const wchar_t *host = NULL;
+    wchar_t path[600];
+    DWORD res = fetch_manifest(pub, &m, &host, path, 600, 0);
+    if (res) return res;
+    if (m.ver <= file_version(self)) return UPD_LATEST; // 같거나 낮은 버전은 받지 않아요 (예전 서명 파일을 다시 내밀어도 되돌아가지 않게)
+    reg_set(L"UpdateVersion", pack_ver(m.ver)); // 진행 막대에 "1.0.5 받는 중" 으로 보여 주려고
+    set_stage(STAGE_DOWNLOAD, 0);
+    DWORD el = 0;
+    BYTE *bin = http_get(host, path, 16 * 1024 * 1024, &el, NULL, TRUE);
+    if (!bin) return UPD_NET;
+    set_stage(STAGE_INSTALL, 100);
     BYTE h[32];
+    res = UPD_BAD;
     if (sha256(bin, el, h) && memcmp(h, m.sha256, 32) == 0) {
         // 관리자만 쓸 수 있는 설치 폴더에 써요 (쓴 뒤 바꿔치기되지 않게)
         HANDLE f = CreateFileW(neu, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -680,7 +738,6 @@ static DWORD update_once(void) {
             BOOL w = WriteFile(f, bin, el, &wrote, NULL) && wrote == el;
             CloseHandle(f);
             if (w && file_version(neu) == m.ver) { // 파일 속 버전도 서명한 버전과 같아야 해요
-                reg_set(L"UpdateVersion", pack_ver(m.ver));
                 res = UPD_READY;
             } else {
                 DeleteFileW(neu);
@@ -689,8 +746,6 @@ static DWORD update_once(void) {
         }
     }
     HeapFree(GetProcessHeap(), 0, bin);
-out:
-    HeapFree(GetProcessHeap(), 0, man);
     return res;
 }
 
@@ -702,6 +757,7 @@ static DWORD WINAPI update_worker(LPVOID p) {
     if (r == UPD_READY) {
         PostMessageW(g_guard_wnd, WM_GUARD_SWAP, 0, 0); // 결과는 바꿔 넣은 뒤에 적어요
     } else {
+        set_stage(STAGE_IDLE, 0);
         reg_set(L"UpdateResult", r);
         reg_set(L"UpdateChecked", unix_now());
     }
@@ -728,6 +784,7 @@ static void update_cleanup(void) {
 }
 
 static void update_result(DWORD r) {
+    set_stage(STAGE_IDLE, 0);
     reg_set(L"UpdateResult", r);
     reg_set(L"UpdateChecked", unix_now());
 }
@@ -846,6 +903,20 @@ static const wchar_t *rc_text(DWORD rc) {
     case RC_TASK: return L"작업 스케줄러에 등록하지 못했어요.";
     default: return L"관리자 권한으로 처리하지 못했어요.";
     }
+}
+
+// --update-probe [github|aurora]: 서명된 업데이트 정보를 받아 확인만 해요 (설치하지 않아요, 시험용)
+//   0 받고 서명이 맞음 · 30+결과 (33 인터넷, 34 서명, 39 파일 없음) · 24 공개 키 없음 · 25 Aurora 주소 없이 만든 빌드
+static int probe_cli(int argc, wchar_t **argv) {
+    BYTE pub[64];
+    if (!sign_pub(SBG_SIGN_PUB, pub)) return 24;
+    int only = argc > 2 && wcscmp(argv[2], L"github") == 0 ? 1 : argc > 2 && wcscmp(argv[2], L"aurora") == 0 ? 2 : 0;
+    if (only == 2 && !SBG_AURORA_HOST[0]) return 25;
+    sbg_manifest m;
+    const wchar_t *host = NULL;
+    wchar_t path[600];
+    DWORD r = fetch_manifest(pub, &m, &host, path, 600, only);
+    return r ? 30 + (int)r : 0;
 }
 
 // --verify-update <update.txt> <exe> [공개 키 128자]: 서명·해시·파일 버전만 봐요 (설치하지 않아요, 시험용)
@@ -1084,6 +1155,8 @@ static void show_upd_info(HWND h) {
         swprintf(t, 200, L"%ls 로 업데이트했어요 · %ls", v, ago);
     else if (r == UPD_NET)
         swprintf(t, 200, L"새 버전을 확인하지 못했어요 (인터넷 연결) · %ls", ago);
+    else if (r == UPD_NOTFOUND)
+        swprintf(t, 200, L"업데이트 파일을 찾지 못했어요. 다음에 다시 확인해요 · %ls", ago);
     else if (r == UPD_BAD)
         swprintf(t, 200, L"받은 파일의 서명이 맞지 않아서 설치하지 않았어요 · %ls", ago);
     else if (r == UPD_WRITE)
@@ -1095,7 +1168,69 @@ static void show_upd_info(HWND h) {
     SetDlgItemTextW(h, IDC_UPDINFO, t);
 }
 
-static DWORD g_upd_wait, g_upd_ticks;
+static DWORD g_upd_ticks, g_upd_seen;
+static BOOL g_upd_asked; // "업데이트 확인"을 눌러서 기다리는 중
+
+// 업데이트가 끝나면: 알리고, 이 설정 창을 새 버전으로 다시 열어요 (이 창은 예전 exe 로 떠 있어서)
+static void upd_done(HWND h) {
+    wchar_t t[160], inst[MAX_PATH], cmd[MAX_PATH + 4];
+    DWORD pv = reg_get(L"UpdateVersion", 0);
+    swprintf(t, 160, L"%lu.%lu.%lu 로 업데이트했어요. 설정 창을 새 버전으로 다시 열게요.", (unsigned long)(pv >> 16), (unsigned long)((pv >> 8) & 0xFF), (unsigned long)(pv & 0xFF));
+    MessageBoxW(h, t, APP_TITLE, MB_OK | MB_ICONINFORMATION);
+    if (installed_exe(inst, MAX_PATH) && file_exists(inst)) {
+        swprintf(cmd, MAX_PATH + 4, L"\"%ls\"", inst);
+        STARTUPINFOW si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(inst, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            EndDialog(h, 0);
+            return;
+        }
+    }
+    show_upd_info(h);
+}
+
+// 막기 프로그램이 확인·받기·바꿔 넣기를 하는 동안 막대로 보여 줘요 (0.3초마다)
+static void upd_tick(HWND h) {
+    HWND bar = GetDlgItem(h, IDC_UPDPROG);
+    DWORD st = guard_running() ? reg_get(L"UpdateStage", 0) : 0, stage = st >> 8, pct = st & 0xFF;
+    DWORD checked = reg_get(L"UpdateChecked", 0);
+    if (checked != g_upd_seen) { // 결과가 새로 적혔어요
+        g_upd_seen = checked;
+        g_upd_asked = FALSE;
+        ShowWindow(bar, SW_HIDE);
+        EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
+        if (reg_get(L"UpdateResult", UPD_NONE) == UPD_UPDATED) {
+            upd_done(h);
+            return;
+        }
+        show_upd_info(h);
+        return;
+    }
+    if (stage == STAGE_CHECK || stage == STAGE_DOWNLOAD || stage == STAGE_INSTALL) {
+        wchar_t t[160];
+        DWORD pv = reg_get(L"UpdateVersion", 0);
+        g_upd_ticks = 0;
+        if (stage == STAGE_CHECK)
+            wcscpy(t, L"새 버전을 확인하고 있어요…");
+        else if (stage == STAGE_DOWNLOAD)
+            swprintf(t, 160, L"새 버전 %lu.%lu.%lu 을 받고 있어요… %lu%%", (unsigned long)(pv >> 16), (unsigned long)((pv >> 8) & 0xFF), (unsigned long)(pv & 0xFF), (unsigned long)pct);
+        else
+            wcscpy(t, L"서명을 확인하고 새 버전으로 바꿔 넣고 있어요…");
+        SetDlgItemTextW(h, IDC_UPDINFO, t);
+        SendMessageW(bar, PBM_SETPOS, stage == STAGE_CHECK ? 0 : stage == STAGE_INSTALL ? 100 : pct, 0);
+        ShowWindow(bar, SW_SHOW);
+        EnableWindow(GetDlgItem(h, IDC_CHECKUPD), FALSE);
+        return;
+    }
+    ShowWindow(bar, SW_HIDE);
+    if (g_upd_asked && ++g_upd_ticks > 200) { // 눌렀는데 1분 동안 아무 일이 없어요
+        g_upd_asked = FALSE;
+        SetDlgItemTextW(h, IDC_UPDINFO, L"응답이 없어요. 잠시 뒤에 다시 해 주세요.");
+        EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
+    }
+}
 
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -1114,6 +1249,10 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetDlgItemTextW(h, IDC_CHECKUPD, L"업데이트 확인");
         CheckDlgButton(h, IDC_AUTOUPD, reg_get(L"AutoUpdate", 1) ? BST_CHECKED : BST_UNCHECKED);
         show_upd_info(h);
+        SendDlgItemMessageW(h, IDC_UPDPROG, PBM_SETRANGE32, 0, 100);
+        ShowWindow(GetDlgItem(h, IDC_UPDPROG), SW_HIDE);
+        g_upd_seen = reg_get(L"UpdateChecked", 0);
+        SetTimer(h, 20, 300, NULL); // 저절로 업데이트가 이 창이 떠 있는 동안 일어나도 막대·알림을 보여 줘요
         SetDlgItemTextW(h, IDOK, L"저장하고 켜기");
         SetDlgItemTextW(h, IDC_UNINSTALL, L"지우기");
         SetDlgItemTextW(h, IDCANCEL, L"닫기");
@@ -1153,17 +1292,7 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(h, wp);
             set_lamp(h, (int)(wp - 10), LAMP_OFF);
         }
-        if (wp == 20) { // "업데이트 확인"을 누른 뒤 결과가 적힐 때까지 (막기 프로그램이 확인해요)
-            if (reg_get(L"UpdateChecked", 0) != g_upd_wait) {
-                KillTimer(h, 20);
-                show_upd_info(h);
-                EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
-            } else if (++g_upd_ticks > 60) {
-                KillTimer(h, 20);
-                SetDlgItemTextW(h, IDC_UPDINFO, L"응답이 없어요. 잠시 뒤에 다시 해 주세요.");
-                EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
-            }
-        }
+        if (wp == 20) upd_tick(h);
         return TRUE;
     case WM_SBG_BTN:
         on_side_button(h, wp, lp);
@@ -1246,12 +1375,11 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (!is_installed() || !guard_running()) {
                 SetDlgItemTextW(h, IDC_UPDINFO, L"설치하고 켜 둔 뒤에 확인할 수 있어요 (켜져 있는 프로그램이 확인해요).");
             } else {
-                g_upd_wait = reg_get(L"UpdateChecked", 0);
                 g_upd_ticks = 0;
+                g_upd_asked = TRUE;
                 signal_guard(EV_UPDATE);
                 SetDlgItemTextW(h, IDC_UPDINFO, L"새 버전을 확인하고 있어요…");
                 EnableWindow(GetDlgItem(h, IDC_CHECKUPD), FALSE);
-                SetTimer(h, 20, 1000, NULL);
             }
             return TRUE;
         }
@@ -1301,6 +1429,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     if (wcscmp(a1, L"--run") == 0) return run_guard();
     if (wcscmp(a1, L"--status") == 0) return guard_running() ? 0 : 1; // 0 = 돌고 있어요
     if (wcscmp(a1, L"--verify-update") == 0) return verify_cli(argc, argv);
+    if (wcscmp(a1, L"--update-probe") == 0) return probe_cli(argc, argv);
     if (wcscmp(a1, L"--stop") == 0) {
         stop_guard_wait(3000);
         return guard_running() ? 1 : 0;
@@ -1310,7 +1439,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     if (wcscmp(a1, L"--remove-task") == 0) return is_elevated() ? do_remove_task() : RC_BAD_ARGS;
     if (wcscmp(a1, L"--uninstall") == 0) return is_elevated() ? do_uninstall() : RC_BAD_ARGS;
 
-    INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
     DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_MAIN), NULL, dlg_proc, 0);
     return 0;

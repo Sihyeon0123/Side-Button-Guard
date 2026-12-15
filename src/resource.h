@@ -17,3 +17,4 @@
 #define IDC_AUTOUPD 115
 #define IDC_CHECKUPD 116
 #define IDC_UPDINFO 117
+#define IDC_UPDPROG 118
