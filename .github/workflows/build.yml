@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: mingw-w64 설치
+        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
+      - name: 떨림 막기 규칙 시험
+        run: ./build.sh test
+      - name: exe 만들기
+        run: |
+          ./build.sh
+          cd build && sha256sum Side-Button-Guard.exe > Side-Button-Guard.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Side-Button-Guard
+          path: |
+            build/Side-Button-Guard.exe
+            build/Side-Button-Guard.exe.sha256
+
+  # 진짜 윈도우에서 켜기·끄기·작업 스케줄러 등록·지우기를 해 봐요 (러너는 관리자 권한이에요)
+  windows-smoke:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Side-Button-Guard
+      - name: 켜기·상태·끄기
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path .\Side-Button-Guard.exe).Path
+          Start-Process $exe -ArgumentList '--run'
+          Start-Sleep -Seconds 2
+          $p = Start-Process $exe -ArgumentList '--status' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "켜지지 않았어요 ($($p.ExitCode))" }
+          $p = Start-Process $exe -ArgumentList '--run' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "두 번째 실행이 바로 끝나지 않았어요" }
+          $p = Start-Process $exe -ArgumentList '--stop' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "끄지 못했어요" }
+          $p = Start-Process $exe -ArgumentList '--status' -Wait -PassThru
+          if ($p.ExitCode -ne 1) { throw "끈 뒤에도 돌고 있어요" }
+          Write-Host "켜기·끄기 통과"
+      - name: 저절로 켜기 등록·지우기
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path .\Side-Button-Guard.exe).Path
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $p = Start-Process $exe -ArgumentList '--install', $sid -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "등록 실패 ($($p.ExitCode))" }
+          $t = Get-ScheduledTask -TaskName 'Side-Button-Guard'
+          $t.Principal | Format-List
+          $t.Actions | Format-List
+          if ($t.Principal.RunLevel -ne 'Highest') { throw "가장 높은 권한이 아니에요" }
+          if ($t.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') { throw "로그인 트리거가 아니에요" }
+          $installed = Join-Path $env:ProgramFiles 'Side-Button-Guard\Side-Button-Guard.exe'
+          if (-not (Test-Path $installed)) { throw "설치 폴더에 없어요" }
+          if (Test-Path (Join-Path $env:ProgramFiles 'Side-Button-Guard\task.xml')) { throw "task.xml 이 남았어요" }
+          $link = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Side Button Guard.lnk'
+          if (-not (Test-Path $link)) { throw "시작 메뉴 바로가기가 없어요" }
+          $p = Start-Process $exe -ArgumentList '--uninstall' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "지우기 실패" }
+          if (Get-ScheduledTask -TaskName 'Side-Button-Guard' -ErrorAction SilentlyContinue) { throw "작업이 남았어요" }
+          if (Test-Path $link) { throw "바로가기가 남았어요" }
+          Start-Sleep -Seconds 8
+          if (Test-Path (Split-Path $installed)) { throw "설치 폴더가 남았어요" }
+          Write-Host "등록·지우기 통과"
+      - name: 잘못된 SID 는 거절해요
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path .\Side-Button-Guard.exe).Path
+          foreach ($bad in @('S-1-5-21-1&2', 'x', 'S-1-5-21-1"<a>')) {
+            $p = Start-Process $exe -ArgumentList '--install', $bad -Wait -PassThru
+            if ($p.ExitCode -ne 10) { throw "잘못된 SID '$bad' 를 받았어요 ($($p.ExitCode))" }
+          }
+          if (Get-ScheduledTask -TaskName 'Side-Button-Guard' -ErrorAction SilentlyContinue) { throw "작업이 생겼어요" }
+          Write-Host "거절 통과"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, windows-smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Side-Button-Guard
+      - name: 릴리스 만들기
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "Side Button Guard $GITHUB_REF_NAME" \
+            --notes "Side-Button-Guard.exe 를 받아서 실행하세요. 자세한 사용법은 README 를 봐 주세요."

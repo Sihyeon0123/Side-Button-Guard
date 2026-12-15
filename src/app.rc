@@ -1,0 +1,48 @@
+// 화면 글자는 main.c 에서 넣어요 (리소스 파일의 한글 인코딩 문제를 피하려고)
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+1 RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041204B0"
+    BEGIN
+      VALUE "FileDescription", "Side Button Guard"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "ProductName", "Side Button Guard"
+      VALUE "ProductVersion", "1.0.0"
+      VALUE "OriginalFilename", "Side-Button-Guard.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x412, 1200
+  END
+END
+
+IDD_MAIN DIALOGEX 0, 0, 276, 186
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "Side Button Guard"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+  LTEXT "", IDC_STATUS, 12, 10, 252, 20
+  LTEXT "", IDC_COUNT, 12, 32, 252, 10
+  LTEXT "", IDC_BACK_LABEL, 12, 54, 110, 10
+  COMBOBOX IDC_BACK, 128, 52, 80, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  LTEXT "", IDC_FWD_LABEL, 12, 72, 110, 10
+  COMBOBOX IDC_FWD, 128, 70, 80, 200, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  LTEXT "", IDC_HELPTEXT, 12, 92, 252, 30
+  AUTOCHECKBOX "", IDC_AUTOSTART, 12, 126, 252, 22, BS_MULTILINE | WS_TABSTOP
+  DEFPUSHBUTTON "", IDOK, 12, 160, 76, 16
+  PUSHBUTTON "", IDC_STOP, 92, 160, 50, 16
+  PUSHBUTTON "", IDC_UNINSTALL, 146, 160, 50, 16
+  PUSHBUTTON "", IDCANCEL, 214, 160, 50, 16
+END

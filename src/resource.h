@@ -1,0 +1,12 @@
+#define IDI_APP 1
+#define IDD_MAIN 100
+#define IDC_STATUS 101
+#define IDC_COUNT 102
+#define IDC_BACK_LABEL 103
+#define IDC_BACK 104
+#define IDC_FWD_LABEL 105
+#define IDC_FWD 106
+#define IDC_HELPTEXT 107
+#define IDC_AUTOSTART 108
+#define IDC_STOP 109
+#define IDC_UNINSTALL 110
