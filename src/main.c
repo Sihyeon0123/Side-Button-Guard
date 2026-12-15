@@ -2,6 +2,7 @@
 //
 // 실행 방법
 //   (인자 없음)      설정 창을 열어요 (처음이면 여기서 켜기·저절로 켜기를 골라요)
+//                    설치된 것보다 새 버전의 exe 로 열면 저절로 업데이트해요 (관리자 확인 한 번, 설정은 그대로)
 //   --run            막기를 시작해요 (창 없이 조용히, 작업 스케줄러가 로그인할 때 이걸로 켜요)
 //   --status         돌고 있으면 0, 아니면 1 을 돌려줘요 (시험·스크립트용)
 //   --stop           돌고 있는 막기를 꺼요
@@ -36,7 +37,7 @@
 #include "debounce.h"
 #include "resource.h"
 
-#define APP_VERSION L"1.0.0"
+#define APP_VERSION L"1.0.1"
 #define APP_TITLE L"Side Button Guard"
 #define APP_DIR L"Side-Button-Guard"
 #define EXE_NAME L"Side-Button-Guard.exe"
@@ -467,6 +468,25 @@ static DWORD elevate(HWND owner, const wchar_t *args) {
     return code;
 }
 
+// exe 의 파일 버전 (app.rc 의 FILEVERSION). 못 읽으면 0
+static ULONGLONG file_version(const wchar_t *path) {
+    DWORD dummy = 0, n = GetFileVersionInfoSizeW(path, &dummy);
+    if (!n) return 0;
+    void *buf = HeapAlloc(GetProcessHeap(), 0, n);
+    if (!buf) return 0;
+    ULONGLONG v = 0;
+    VS_FIXEDFILEINFO *fi = NULL;
+    UINT len = 0;
+    if (GetFileVersionInfoW(path, 0, n, buf) && VerQueryValueW(buf, L"\\", (void **)&fi, &len) && fi && len >= sizeof *fi)
+        v = ((ULONGLONG)fi->dwFileVersionMS << 32) | fi->dwFileVersionLS;
+    HeapFree(GetProcessHeap(), 0, buf);
+    return v;
+}
+
+static void version_text(ULONGLONG v, wchar_t *out, size_t n) {
+    swprintf(out, n, L"%u.%u.%u", (unsigned)(v >> 48), (unsigned)((v >> 32) & 0xFFFF), (unsigned)((v >> 16) & 0xFFFF));
+}
+
 static BOOL is_installed(void) {
     wchar_t exe[MAX_PATH];
     return reg_get(L"Installed", 0) && installed_exe(exe, MAX_PATH) && file_exists(exe);
@@ -546,17 +566,99 @@ static const wchar_t *rc_text(DWORD rc) {
     }
 }
 
+// ---------- 설정 창의 램프 ----------
+// 창이 열려 있는 동안만 훅을 하나 더 걸어서, 사이드 버튼을 누르면 이름 앞의 불을 켜요.
+// 막지 않고 창에 알리기만 해요 (훅 안에서는 PostMessage 만 — 빨리 끝나야 해요).
+// 빨강(막음)은 창에서 고른 시간으로 따로 계산해요. 저장하기 전에도 시험해 볼 수 있어요.
+
+#define WM_SBG_BTN (WM_APP + 1)
+#define WM_SBG_UPDATE (WM_APP + 2)
+static ULONGLONG g_upd_from, g_upd_to; // 저절로 업데이트할 때 (설치된 버전 → 이 exe 의 버전)
+enum { LAMP_OFF, LAMP_PASS, LAMP_DROP };
+
+static HWND g_dlg;
+static HHOOK g_lamp_hook;
+static sbg_btn g_pv[2];  // 0 뒤로가기(XBUTTON1) · 1 앞으로가기(XBUTTON2)
+static int g_lamp[2];
+static unsigned g_hits[2], g_drops[2];
+
+static LRESULT CALLBACK lamp_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_dlg && (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP)) {
+        const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
+        WORD which = HIWORD(m->mouseData);
+        if (!(m->flags & LLMHF_INJECTED) && (which == XBUTTON1 || which == XBUTTON2))
+            PostMessageW(g_dlg, WM_SBG_BTN, (which == XBUTTON1 ? 0 : 1) | (wp == WM_XBUTTONDOWN ? 2 : 0), (LPARAM)(m->time ? m->time : GetTickCount()));
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+// 막기 훅보다 먼저 불려야 막힌 누름도 보여요. 훅은 나중에 건 것이 먼저라서, 막기가 다시 걸려도 곧 앞으로 오게 몇 초마다 다시 걸어요
+static void lamp_hook_on(void) {
+    HHOOK n = SetWindowsHookExW(WH_MOUSE_LL, lamp_proc, GetModuleHandleW(NULL), 0);
+    if (!n) return;
+    if (g_lamp_hook) UnhookWindowsHookEx(g_lamp_hook);
+    g_lamp_hook = n;
+}
+
+static void set_lamp(HWND h, int i, int st) {
+    g_lamp[i] = st;
+    InvalidateRect(GetDlgItem(h, i == 0 ? IDC_BACK_LAMP : IDC_FWD_LAMP), NULL, TRUE);
+}
+
+static void show_hits(HWND h, int i) {
+    wchar_t t[64];
+    if (g_drops[i])
+        swprintf(t, 64, L"%u번 · 막음 %u", g_hits[i], g_drops[i]);
+    else
+        swprintf(t, 64, L"%u번", g_hits[i]);
+    SetDlgItemTextW(h, i == 0 ? IDC_BACK_HIT : IDC_FWD_HIT, t);
+}
+
+static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
+    int i = (int)(wp & 1);
+    uint32_t now = (uint32_t)lp;
+    if (wp & 2) {
+        DWORD ms = combo_ms(GetDlgItem(h, i == 0 ? IDC_BACK : IDC_FWD));
+        g_hits[i]++;
+        if (sbg_down(&g_pv[i], now, ms)) {
+            g_drops[i]++;
+            set_lamp(h, i, LAMP_DROP);
+            SetTimer(h, 10 + i, 400, NULL); // 빨강은 잠깐만
+        } else {
+            KillTimer(h, 10 + i);
+            set_lamp(h, i, LAMP_PASS);
+        }
+        show_hits(h, i);
+    } else {
+        sbg_up(&g_pv[i], now);
+        if (g_lamp[i] == LAMP_PASS) set_lamp(h, i, LAMP_OFF);
+    }
+}
+
+static INT_PTR lamp_color(HWND h, HDC dc, HWND ctl) {
+    int id = GetDlgCtrlID(ctl);
+    if (id != IDC_BACK_LAMP && id != IDC_FWD_LAMP) return FALSE;
+    int st = g_lamp[id == IDC_BACK_LAMP ? 0 : 1];
+    (void)h;
+    SetTextColor(dc, st == LAMP_PASS ? RGB(22, 163, 74) : st == LAMP_DROP ? RGB(220, 38, 38) : RGB(160, 160, 160));
+    SetBkMode(dc, TRANSPARENT);
+    return (INT_PTR)GetSysColorBrush(COLOR_3DFACE);
+}
+
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    (void)lp;
     switch (msg) {
     case WM_INITDIALOG: {
         HICON ic = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_APP));
         SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)ic);
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)ic);
         SetWindowTextW(h, APP_TITLE L" " APP_VERSION);
-        SetDlgItemTextW(h, IDC_BACK_LABEL, L"뒤로가기 버튼 (앞쪽)");
-        SetDlgItemTextW(h, IDC_FWD_LABEL, L"앞으로가기 버튼 (뒤쪽)");
-        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 이 시간 동안 다시 들어오는 누름을 무시해요. 스위치가 닳아서 생기는 더블클릭은 보통 200ms 면 막혀요. 일부러 빠르게 두 번 누르는 것도 한 번으로 세요.");
+        SetDlgItemTextW(h, IDC_FWD_LABEL, L"앞으로가기 버튼");
+        SetDlgItemTextW(h, IDC_BACK_LABEL, L"뒤로가기 버튼");
+        SetDlgItemTextW(h, IDC_FWD_LAMP, L"●");
+        SetDlgItemTextW(h, IDC_BACK_LAMP, L"●");
+        show_hits(h, 0);
+        show_hits(h, 1);
+        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 보통 200ms 면 막혀요. 사이드 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음, 고른 시간 기준).");
         SetDlgItemTextW(h, IDC_AUTOSTART, L"로그인할 때 저절로 켜기 (아이콘 없이 조용히, 관리자 권한 창에서도 막아요 · 처음 한 번 관리자 확인)");
         SetDlgItemTextW(h, IDOK, L"저장하고 켜기");
         SetDlgItemTextW(h, IDC_UNINSTALL, L"지우기");
@@ -566,13 +668,67 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // 처음이면 저절로 켜기를 켜 둔 채로 보여 줘요
         BOOL first = reg_get(L"BackMs", 0xFFFFFFFF) == 0xFFFFFFFF;
         CheckDlgButton(h, IDC_AUTOSTART, (is_installed() || first) ? BST_CHECKED : BST_UNCHECKED);
-        update_status(h, first ? L"처음이에요. 시간을 고르고 \"저장하고 켜기\"를 눌러 주세요." : NULL);
+        const wchar_t *note = first ? L"처음이에요. 시간을 고르고 \"저장하고 켜기\"를 눌러 주세요." : NULL;
+        // 설치된 것과 다른 곳에서 열었으면 버전을 견줘요: 더 새것이면 저절로 업데이트, 더 옛것이면 알려만 줘요
+        wchar_t self[MAX_PATH], inst[MAX_PATH], vt[32];
+        static wchar_t old_note[160];
+        if (is_installed() && self_path(self, MAX_PATH) && installed_exe(inst, MAX_PATH) && _wcsicmp(self, inst) != 0) {
+            ULONGLONG sv = file_version(self), iv = file_version(inst);
+            if (sv && sv > iv) {
+                g_upd_from = iv;
+                g_upd_to = sv;
+                note = L"새 버전이라 업데이트하고 있어요. 관리자 확인 창에서 \"예\"를 눌러 주세요.";
+                PostMessageW(h, WM_SBG_UPDATE, 0, 0); // 창이 뜬 뒤에 해요
+            } else if (sv && sv < iv) {
+                version_text(iv, vt, 32);
+                swprintf(old_note, 160, L"설치된 버전(%ls)이 이 파일보다 새것이라 그대로 뒀어요.", vt);
+                note = old_note;
+            }
+        }
+        update_status(h, note);
         SetTimer(h, 1, 2000, NULL);
+        g_dlg = h;
+        lamp_hook_on();
+        SetTimer(h, 2, 3000, NULL);
         return TRUE;
     }
     case WM_TIMER:
-        update_status(h, NULL);
+        if (wp == 1) update_status(h, NULL);
+        if (wp == 2) lamp_hook_on();
+        if (wp == 10 || wp == 11) {
+            KillTimer(h, wp);
+            set_lamp(h, (int)(wp - 10), LAMP_OFF);
+        }
         return TRUE;
+    case WM_SBG_BTN:
+        on_side_button(h, wp, lp);
+        return TRUE;
+    case WM_SBG_UPDATE: {
+        // 설치할 때와 같은 길이에요: 예전 것을 끄고 바꿔 넣고 다시 켜요. 설정(HKCU)은 건드리지 않아요
+        wchar_t *sid = user_sid();
+        wchar_t args[200], a[32], b[32];
+        static wchar_t msg[256];
+        swprintf(args, 200, L"--install %ls", sid ? sid : L"");
+        if (sid) LocalFree(sid);
+        DWORD rc = elevate(h, args);
+        version_text(g_upd_from, a, 32);
+        version_text(g_upd_to, b, 32);
+        if (rc == RC_OK)
+            swprintf(msg, 256, L"%ls → %ls 로 업데이트했어요. 설정은 그대로예요. 받은 exe 파일은 지워도 돼요.", a, b);
+        else if (rc == RC_CANCELLED)
+            swprintf(msg, 256, L"업데이트를 취소했어요. 예전 버전(%ls)이 그대로 돌아요. 다시 하려면 이 파일을 다시 열어 주세요.", a);
+        else
+            swprintf(msg, 256, L"업데이트하지 못했어요. %ls", rc_text(rc));
+        update_status(h, msg);
+        return TRUE;
+    }
+    case WM_CTLCOLORSTATIC:
+        return lamp_color(h, (HDC)wp, (HWND)lp);
+    case WM_DESTROY:
+        g_dlg = NULL;
+        if (g_lamp_hook) UnhookWindowsHookEx(g_lamp_hook);
+        g_lamp_hook = NULL;
+        return FALSE;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDOK: {

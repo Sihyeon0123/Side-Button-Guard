@@ -16,5 +16,5 @@ WINDRES=${WINDRES:-x86_64-w64-mingw32-windres}
 $WINDRES -I src -i src/app.rc -o build/app.res.o
 $CC -std=c11 -Os -s -Wall -Wextra -Werror -Wno-missing-field-initializers -municode -mwindows -fno-ident \
   -o build/Side-Button-Guard.exe src/main.c build/app.res.o \
-  -lcomctl32 -ladvapi32 -lshell32 -lole32 -luuid -static-libgcc
+  -lcomctl32 -lversion -ladvapi32 -lshell32 -lole32 -luuid -static-libgcc
 ls -l build/Side-Button-Guard.exe

@@ -10,3 +10,7 @@
 #define IDC_AUTOSTART 108
 #define IDC_STOP 109
 #define IDC_UNINSTALL 110
+#define IDC_BACK_LAMP 111
+#define IDC_FWD_LAMP 112
+#define IDC_BACK_HIT 113
+#define IDC_FWD_HIT 114

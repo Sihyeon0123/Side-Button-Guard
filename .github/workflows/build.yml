@@ -42,6 +42,9 @@ jobs:
         shell: pwsh
         run: |
           $exe = (Resolve-Path .\Side-Button-Guard.exe).Path
+          $v = (Get-Item $exe).VersionInfo.FileVersion
+          if (-not $v) { throw "파일 버전이 없어요 (업데이트할 때 버전을 견줘요)" }
+          Write-Host "파일 버전 $v"
           Start-Process $exe -ArgumentList '--run'
           Start-Sleep -Seconds 2
           $p = Start-Process $exe -ArgumentList '--status' -Wait -PassThru
