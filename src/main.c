@@ -9,8 +9,14 @@
 //   --install SID    [관리자] Program Files 에 복사하고, 그 사용자가 로그인할 때 켜지게 작업 스케줄러에 등록해요
 //   --remove-task    [관리자] 저절로 켜기만 지워요
 //   --uninstall      [관리자] 끄고, 저절로 켜기·시작 메뉴·설치 폴더를 지워요
+//   --verify-update M E [공개 키]  update.txt(M)의 서명·해시·버전이 exe(E)와 맞는지만 봐요 (시험용, 설치하지 않아요)
 //
-// 설정은 HKCU\Software\Side-Button-Guard 에 숫자로만 (BackMs, ForwardMs, Installed, Elevated, Blocked)
+// 자동 업데이트: 설치된 막기 프로그램이 하루에 한 번 github.com 의 이 저장소 최신 릴리스에서 update.txt 를 받아요.
+//   서명(ECDSA P-256, 공개 키는 signkey.h)·exe 의 SHA-256·파일 버전이 모두 맞고 지금보다 높은 버전일 때만
+//   관리자만 고칠 수 있는 설치 폴더에 받아 바꿔 넣고 다시 켜요. 마우스 훅과는 다른 스레드에서 해요.
+//
+// 설정은 HKCU\Software\Side-Button-Guard 에 숫자로만 (BackMs, ForwardMs, Installed, Elevated, Blocked,
+//   AutoUpdate, UpdateChecked, UpdateResult, UpdateVersion)
 // 막기를 하는 프로세스와 설정 창은 따로예요. 설정 창은 이름 붙은 이벤트로 "다시 읽기"·"끄기"를 알려요.
 
 #ifndef UNICODE
@@ -25,6 +31,7 @@
 #endif
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <commctrl.h>
 #include <objbase.h>
 #include <sddl.h>
@@ -33,9 +40,12 @@
 #include <shobjidl.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <winhttp.h>
 
 #include "debounce.h"
+#include "manifest.h"
 #include "resource.h"
+#include "signkey.h"
 
 #define APP_VERSION L"1.0.2"
 #define APP_TITLE L"Side Button Guard"
@@ -47,6 +57,10 @@
 #define MUTEX_NAME L"Local\\SideButtonGuard.Running"
 #define EV_QUIT L"Local\\SideButtonGuard.Quit"
 #define EV_RELOAD L"Local\\SideButtonGuard.Reload"
+#define EV_UPDATE L"Local\\SideButtonGuard.Update"
+// 자동 업데이트를 받는 곳 (이 저장소의 GitHub 릴리스, HTTPS 만)
+#define UPDATE_HOST L"github.com"
+#define UPDATE_REPO L"/Sihyeon0123/Side-Button-Guard"
 
 #define DEFAULT_BACK_MS 200
 #define DEFAULT_FWD_MS 0
@@ -235,11 +249,24 @@ static void save_count(void) {
     }
 }
 
+#define WM_GUARD_SWAP (WM_APP + 10)
+static void update_start(BOOL forced);
+static void update_swap(void);
+static void update_cleanup(void);
+
 static LRESULT CALLBACK guard_wnd(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_TIMER:
         if (wp == 1) save_count();
         if (wp == 2) hook_on(); // 혹시 윈도우가 떼어 냈을 때를 대비해 10분마다 다시 걸어요
+        if (wp == 3) {          // 켜고 3분 뒤 한 번, 그다음은 하루에 한 번 새 버전을 확인해요
+            SetTimer(h, 3, 24 * 60 * 60 * 1000, NULL);
+            update_cleanup();
+            update_start(FALSE);
+        }
+        return 0;
+    case WM_GUARD_SWAP:
+        update_swap();
         return 0;
     case WM_POWERBROADCAST:
         if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) hook_on(); // 절전에서 깨어나면 다시 걸어요
@@ -260,15 +287,27 @@ static void no_throttle(void) {
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s);
 }
 
+static HANDLE g_mtx;
+static HWND g_guard_wnd;
+
 static int run_guard(void) {
     SECURITY_ATTRIBUTES sa;
     SECURITY_ATTRIBUTES *psa = make_sa(&sa) ? &sa : NULL;
-    HANDLE mtx = CreateMutexW(psa, FALSE, MUTEX_NAME);
-    if (!mtx || GetLastError() == ERROR_ALREADY_EXISTS) return 0; // 이미 돌고 있어요
-    HANDLE ev[2];
+    // 업데이트로 다시 켜질 때는 예전 프로세스가 막 끝나는 중일 수 있어서 잠깐 기다려 봐요
+    for (int i = 0; i < 20; i++) {
+        g_mtx = CreateMutexW(psa, FALSE, MUTEX_NAME);
+        if (g_mtx && GetLastError() != ERROR_ALREADY_EXISTS) break;
+        if (g_mtx) CloseHandle(g_mtx);
+        g_mtx = NULL;
+        if (!wcsstr(GetCommandLineW(), L"--after-update")) return 0; // 이미 돌고 있어요
+        Sleep(250);
+    }
+    if (!g_mtx) return 0;
+    HANDLE ev[3];
     ev[0] = CreateEventW(psa, FALSE, FALSE, EV_QUIT);
     ev[1] = CreateEventW(psa, FALSE, FALSE, EV_RELOAD);
-    if (!ev[0] || !ev[1]) return 2;
+    ev[2] = CreateEventW(psa, FALSE, FALSE, EV_UPDATE);
+    if (!ev[0] || !ev[1] || !ev[2]) return 2;
 
     load_settings();
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
@@ -283,16 +322,22 @@ static int run_guard(void) {
     RegisterClassW(&wc);
     // 보이지 않는 창: 절전에서 깨어남·로그아웃 알림을 받으려고만 있어요
     HWND h = CreateWindowExW(0, wc.lpszClassName, APP_TITLE, WS_POPUP, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    g_guard_wnd = h;
     SetTimer(h, 1, 30 * 1000, NULL);
     SetTimer(h, 2, 10 * 60 * 1000, NULL);
+    SetTimer(h, 3, 3 * 60 * 1000, NULL);
     hook_on();
     if (!g_hook) return 3;
 
     for (;;) {
-        DWORD r = MsgWaitForMultipleObjectsEx(2, ev, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        DWORD r = MsgWaitForMultipleObjectsEx(3, ev, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (r == WAIT_OBJECT_0) break;
         if (r == WAIT_OBJECT_0 + 1) {
             load_settings();
+            continue;
+        }
+        if (r == WAIT_OBJECT_0 + 2) { // 설정 창의 "업데이트 확인"
+            update_start(TRUE);
             continue;
         }
         MSG m;
@@ -305,7 +350,7 @@ static int run_guard(void) {
 done:
     if (g_hook) UnhookWindowsHookEx(g_hook);
     save_count();
-    CloseHandle(mtx);
+    CloseHandle(g_mtx);
     return 0;
 }
 
@@ -487,6 +532,243 @@ static void version_text(ULONGLONG v, wchar_t *out, size_t n) {
     swprintf(out, n, L"%u.%u.%u", (unsigned)(v >> 48), (unsigned)((v >> 32) & 0xFFFF), (unsigned)((v >> 16) & 0xFFFF));
 }
 
+// ---------- 자동 업데이트 ----------
+
+enum { UPD_NONE, UPD_LATEST, UPD_UPDATED, UPD_NET, UPD_BAD, UPD_NOKEY, UPD_NOTINST, UPD_WRITE, UPD_READY };
+
+static BOOL sha256(const BYTE *d, DWORD n, BYTE out[32]) {
+    BCRYPT_ALG_HANDLE a;
+    BCRYPT_HASH_HANDLE hh;
+    BOOL ok = FALSE;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, NULL, 0))) return FALSE;
+    if (BCRYPT_SUCCESS(BCryptCreateHash(a, &hh, NULL, 0, NULL, 0, 0))) {
+        ok = BCRYPT_SUCCESS(BCryptHashData(hh, (PUCHAR)d, n, 0)) && BCRYPT_SUCCESS(BCryptFinishHash(hh, out, 32, 0));
+        BCryptDestroyHash(hh);
+    }
+    BCryptCloseAlgorithmProvider(a, 0);
+    return ok;
+}
+
+// ECDSA P-256: pub = X‖Y, sig = r‖s (윈도우에 들어 있는 CNG 로 확인해요)
+static BOOL ecdsa_ok(const BYTE pub[64], const BYTE hash[32], const BYTE sig[64]) {
+    BYTE blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    BCRYPT_ECCKEY_BLOB *b = (BCRYPT_ECCKEY_BLOB *)blob;
+    b->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    b->cbKey = 32;
+    memcpy(blob + sizeof *b, pub, 64);
+    BCRYPT_ALG_HANDLE a;
+    BCRYPT_KEY_HANDLE k;
+    BOOL ok = FALSE;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&a, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0))) return FALSE;
+    if (BCRYPT_SUCCESS(BCryptImportKeyPair(a, NULL, BCRYPT_ECCPUBLIC_BLOB, &k, blob, sizeof blob, 0))) {
+        ok = BCRYPT_SUCCESS(BCryptVerifySignature(k, NULL, (PUCHAR)hash, 32, (PUCHAR)sig, 64, 0));
+        BCryptDestroyKey(k);
+    }
+    BCryptCloseAlgorithmProvider(a, 0);
+    return ok;
+}
+
+// signkey.h 의 공개 키 (비어 있으면 FALSE — 자동 업데이트를 하지 않아요)
+static BOOL sign_pub(const char *hex, BYTE out[64]) { return hex && sbg_unhex(hex, strlen(hex), out, 64); }
+
+// update.txt 의 서명이 맞는지 (exe 를 받기 전에 먼저 봐요)
+static BOOL manifest_ok(const char *buf, size_t len, const BYTE pub[64], sbg_manifest *m) {
+    BYTE h[32];
+    return sbg_parse_manifest(buf, len, m) && sha256((const BYTE *)buf, (DWORD)m->signed_len, h) && ecdsa_ok(pub, h, m->sig);
+}
+
+// https://github.com<path> 를 받아요 (인증서 확인은 윈도우가, 다른 호스트로 넘겨주는 것도 HTTPS 만 따라가요)
+static BYTE *http_get(const wchar_t *path, DWORD max, DWORD *out_len) {
+    BYTE *buf = NULL;
+    DWORD len = 0;
+    BOOL ok = FALSE;
+    HINTERNET s = WinHttpOpen(L"Side-Button-Guard/" APP_VERSION, 4 /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY */, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) s = WinHttpOpen(L"Side-Button-Guard/" APP_VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return NULL;
+    WinHttpSetTimeouts(s, 15000, 15000, 20000, 30000);
+    DWORD proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000 /* TLS 1.3 */;
+    if (!WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof proto)) {
+        proto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, sizeof proto);
+    }
+    HINTERNET c = WinHttpConnect(s, UPDATE_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    if (r) {
+        DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        WinHttpSetOption(r, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof pol);
+    }
+    if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(r, NULL)) {
+        DWORD code = 0, sz = sizeof code;
+        if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &sz, WINHTTP_NO_HEADER_INDEX) && code == 200 &&
+            (buf = HeapAlloc(GetProcessHeap(), 0, max + 1))) {
+            ok = TRUE;
+            for (;;) {
+                DWORD got = 0;
+                if (len >= max) { // 너무 커요
+                    BYTE probe;
+                    if (WinHttpReadData(r, &probe, 1, &got) && got) ok = FALSE;
+                    break;
+                }
+                if (!WinHttpReadData(r, buf + len, max - len, &got)) {
+                    ok = FALSE;
+                    break;
+                }
+                if (!got) break;
+                len += got;
+            }
+        }
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    if (!ok) {
+        if (buf) HeapFree(GetProcessHeap(), 0, buf);
+        return NULL;
+    }
+    buf[len] = 0;
+    *out_len = len;
+    return buf;
+}
+
+static void update_paths(wchar_t *dir, wchar_t *exe, wchar_t *neu, wchar_t *old) {
+    install_dir(dir, MAX_PATH);
+    installed_exe(exe, MAX_PATH);
+    swprintf(neu, MAX_PATH, L"%ls\\update.new", dir);
+    swprintf(old, MAX_PATH, L"%ls\\Side-Button-Guard.old", dir);
+}
+
+static DWORD unix_now(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000000ULL;
+    return (DWORD)(t - 11644473600ULL);
+}
+
+static DWORD pack_ver(ULONGLONG v) { return (DWORD)((v >> 48) << 16 | ((v >> 32) & 0xFF) << 8 | ((v >> 16) & 0xFF)); }
+
+// 한 번 확인하고, 새 버전이면 설치 폴더에 update.new 를 만들어 둬요 (바꿔 넣기는 막기 창의 스레드에서)
+static DWORD update_once(void) {
+    BYTE pub[64];
+    if (!sign_pub(SBG_SIGN_PUB, pub)) return UPD_NOKEY;
+    wchar_t self[MAX_PATH], dir[MAX_PATH], exe[MAX_PATH], neu[MAX_PATH], old[MAX_PATH];
+    update_paths(dir, exe, neu, old);
+    if (!self_path(self, MAX_PATH) || _wcsicmp(self, exe) != 0) return UPD_NOTINST; // 설치된 exe 만 스스로 바꿔요
+    DWORD ml = 0, el = 0;
+    char *man = (char *)http_get(UPDATE_REPO L"/releases/latest/download/update.txt", 4096, &ml);
+    if (!man) return UPD_NET;
+    sbg_manifest m;
+    DWORD res = UPD_BAD;
+    if (!manifest_ok(man, ml, pub, &m)) goto out;
+    if (m.ver <= file_version(self)) { // 같거나 낮은 버전은 받지 않아요 (예전 서명 파일을 다시 내밀어도 되돌아가지 않게)
+        res = UPD_LATEST;
+        goto out;
+    }
+    wchar_t path[200];
+    swprintf(path, 200, UPDATE_REPO L"/releases/download/v%hs/Side-Button-Guard.exe", m.version);
+    BYTE *bin = http_get(path, 16 * 1024 * 1024, &el);
+    if (!bin) {
+        res = UPD_NET;
+        goto out;
+    }
+    BYTE h[32];
+    if (sha256(bin, el, h) && memcmp(h, m.sha256, 32) == 0) {
+        // 관리자만 쓸 수 있는 설치 폴더에 써요 (쓴 뒤 바꿔치기되지 않게)
+        HANDLE f = CreateFileW(neu, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD wrote = 0;
+        res = UPD_WRITE;
+        if (f != INVALID_HANDLE_VALUE) {
+            BOOL w = WriteFile(f, bin, el, &wrote, NULL) && wrote == el;
+            CloseHandle(f);
+            if (w && file_version(neu) == m.ver) { // 파일 속 버전도 서명한 버전과 같아야 해요
+                reg_set(L"UpdateVersion", pack_ver(m.ver));
+                res = UPD_READY;
+            } else {
+                DeleteFileW(neu);
+                res = w ? UPD_BAD : UPD_WRITE;
+            }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, bin);
+out:
+    HeapFree(GetProcessHeap(), 0, man);
+    return res;
+}
+
+static volatile LONG g_upd_busy;
+
+static DWORD WINAPI update_worker(LPVOID p) {
+    (void)p;
+    DWORD r = update_once();
+    if (r == UPD_READY) {
+        PostMessageW(g_guard_wnd, WM_GUARD_SWAP, 0, 0); // 결과는 바꿔 넣은 뒤에 적어요
+    } else {
+        reg_set(L"UpdateResult", r);
+        reg_set(L"UpdateChecked", unix_now());
+    }
+    InterlockedExchange(&g_upd_busy, 0);
+    return 0;
+}
+
+// forced: 설정 창의 "업데이트 확인" (저절로 업데이트를 꺼 둬도 확인해요)
+static void update_start(BOOL forced) {
+    if (!forced && !reg_get(L"AutoUpdate", 1)) return;
+    if (InterlockedCompareExchange(&g_upd_busy, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, update_worker, NULL, 0, NULL);
+    if (t)
+        CloseHandle(t);
+    else
+        InterlockedExchange(&g_upd_busy, 0);
+}
+
+// 예전 exe 를 치워요 (바꿔 넣은 뒤 새로 켜진 쪽에서)
+static void update_cleanup(void) {
+    wchar_t dir[MAX_PATH], exe[MAX_PATH], neu[MAX_PATH], old[MAX_PATH];
+    update_paths(dir, exe, neu, old);
+    DeleteFileW(old);
+}
+
+static void update_result(DWORD r) {
+    reg_set(L"UpdateResult", r);
+    reg_set(L"UpdateChecked", unix_now());
+}
+
+// 막기 창의 스레드에서: 돌고 있는 exe 를 .old 로 이름만 바꾸고(돌고 있어도 돼요) 새 exe 를 그 자리에 둔 뒤 새것으로 다시 켜요
+static void update_swap(void) {
+    wchar_t dir[MAX_PATH], exe[MAX_PATH], neu[MAX_PATH], old[MAX_PATH], cmd[MAX_PATH + 40];
+    update_paths(dir, exe, neu, old);
+    if (!file_exists(neu)) return;
+    DeleteFileW(old);
+    if (!MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(neu);
+        update_result(UPD_WRITE);
+        return;
+    }
+    if (!MoveFileExW(neu, exe, 0)) {
+        MoveFileExW(old, exe, 0); // 되돌려요
+        DeleteFileW(neu);
+        update_result(UPD_WRITE);
+        return;
+    }
+    update_result(UPD_UPDATED);
+    if (g_hook) UnhookWindowsHookEx(g_hook);
+    g_hook = NULL;
+    save_count();
+    CloseHandle(g_mtx); // 새것이 이 이름을 잡을 수 있게
+    g_mtx = NULL;
+    swprintf(cmd, MAX_PATH + 40, L"\"%ls\" --run --after-update", exe);
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else { // 그래도 안 되면 작업 스케줄러로 켜 봐요
+        wchar_t args[128];
+        swprintf(args, 128, L"/Run /TN \"%ls\"", TASK_NAME);
+        schtasks(args);
+    }
+    ExitProcess(0);
+}
+
 static BOOL is_installed(void) {
     wchar_t exe[MAX_PATH];
     return reg_get(L"Installed", 0) && installed_exe(exe, MAX_PATH) && file_exists(exe);
@@ -564,6 +846,49 @@ static const wchar_t *rc_text(DWORD rc) {
     case RC_TASK: return L"작업 스케줄러에 등록하지 못했어요.";
     default: return L"관리자 권한으로 처리하지 못했어요.";
     }
+}
+
+// --verify-update <update.txt> <exe> [공개 키 128자]: 서명·해시·파일 버전만 봐요 (설치하지 않아요, 시험용)
+//   0 맞음 · 20 파일을 못 읽음 · 21 서명·모양이 틀림 · 22 exe 해시가 다름 · 23 파일 버전이 다름 · 24 공개 키 없음
+static BYTE *read_all(const wchar_t *path, DWORD max, DWORD *len) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(f, NULL), got = 0;
+    BYTE *b = sz <= max ? HeapAlloc(GetProcessHeap(), 0, sz + 1) : NULL;
+    if (b && !(ReadFile(f, b, sz, &got, NULL) && got == sz)) {
+        HeapFree(GetProcessHeap(), 0, b);
+        b = NULL;
+    }
+    CloseHandle(f);
+    if (b) {
+        b[sz] = 0;
+        *len = sz;
+    }
+    return b;
+}
+
+static int verify_cli(int argc, wchar_t **argv) {
+    BYTE pub[64];
+    char hex[200] = "";
+    if (argc > 4) WideCharToMultiByte(CP_ACP, 0, argv[4], -1, hex, sizeof hex, NULL, NULL);
+    if (!sign_pub(argc > 4 ? hex : SBG_SIGN_PUB, pub)) return 24;
+    if (argc < 4) return 20;
+    DWORD ml = 0, el = 0;
+    BYTE *man = read_all(argv[2], 4096, &ml), *bin = read_all(argv[3], 16 * 1024 * 1024, &el);
+    int rc = 0;
+    sbg_manifest m;
+    BYTE h[32];
+    if (!man || !bin)
+        rc = 20;
+    else if (!manifest_ok((const char *)man, ml, pub, &m))
+        rc = 21;
+    else if (!sha256(bin, el, h) || memcmp(h, m.sha256, 32) != 0)
+        rc = 22;
+    else if (file_version(argv[3]) != m.ver)
+        rc = 23;
+    if (man) HeapFree(GetProcessHeap(), 0, man);
+    if (bin) HeapFree(GetProcessHeap(), 0, bin);
+    return rc;
 }
 
 // ---------- 설정 창의 램프 ----------
@@ -698,6 +1023,44 @@ static void draw_lamp(const DRAWITEMSTRUCT *d) {
     DeleteObject(pen);
 }
 
+// 자동 업데이트 줄: 마지막 확인 결과
+static void show_upd_info(HWND h) {
+    wchar_t t[200], ago[40], v[24];
+    BYTE pub[64];
+    DWORD r = reg_get(L"UpdateResult", UPD_NONE), at = reg_get(L"UpdateChecked", 0), now = unix_now(), pv = reg_get(L"UpdateVersion", 0);
+    DWORD d = at && now > at ? now - at : 0;
+    if (d < 60)
+        wcscpy(ago, L"방금");
+    else if (d < 3600)
+        swprintf(ago, 40, L"%lu분 전", (unsigned long)(d / 60));
+    else if (d < 86400)
+        swprintf(ago, 40, L"%lu시간 전", (unsigned long)(d / 3600));
+    else
+        swprintf(ago, 40, L"%lu일 전", (unsigned long)(d / 86400));
+    swprintf(v, 24, L"%lu.%lu.%lu", (unsigned long)(pv >> 16), (unsigned long)((pv >> 8) & 0xFF), (unsigned long)(pv & 0xFF));
+    if (!sign_pub(SBG_SIGN_PUB, pub))
+        wcscpy(t, L"이 빌드는 자동 업데이트를 하지 않아요 (서명 키가 없어요).");
+    else if (!at || r == UPD_NONE)
+        wcscpy(t, L"아직 새 버전을 확인하지 않았어요.");
+    else if (r == UPD_LATEST)
+        swprintf(t, 200, L"최신 버전이에요 · %ls 확인", ago);
+    else if (r == UPD_UPDATED)
+        swprintf(t, 200, L"%ls 로 업데이트했어요 · %ls", v, ago);
+    else if (r == UPD_NET)
+        swprintf(t, 200, L"새 버전을 확인하지 못했어요 (인터넷 연결) · %ls", ago);
+    else if (r == UPD_BAD)
+        swprintf(t, 200, L"받은 파일의 서명이 맞지 않아서 설치하지 않았어요 · %ls", ago);
+    else if (r == UPD_WRITE)
+        swprintf(t, 200, L"새 버전으로 바꿔 넣지 못했어요. 다음에 다시 해요 · %ls", ago);
+    else if (r == UPD_NOTINST)
+        wcscpy(t, L"설치된 프로그램에서만 스스로 업데이트해요.");
+    else
+        wcscpy(t, L"");
+    SetDlgItemTextW(h, IDC_UPDINFO, t);
+}
+
+static DWORD g_upd_wait, g_upd_ticks;
+
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INITDIALOG: {
@@ -711,6 +1074,10 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         show_hits(h, 1);
         SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 보통 200ms 면 막혀요. 사이드 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음 · 파랑 막을 수 없는 누름).");
         SetDlgItemTextW(h, IDC_AUTOSTART, L"로그인할 때 저절로 켜기 (아이콘 없이 조용히, 관리자 권한 창에서도 막아요 · 처음 한 번 관리자 확인)");
+        SetDlgItemTextW(h, IDC_AUTOUPD, L"새 버전이 나오면 저절로 업데이트 (서명을 확인해요)");
+        SetDlgItemTextW(h, IDC_CHECKUPD, L"업데이트 확인");
+        CheckDlgButton(h, IDC_AUTOUPD, reg_get(L"AutoUpdate", 1) ? BST_CHECKED : BST_UNCHECKED);
+        show_upd_info(h);
         SetDlgItemTextW(h, IDOK, L"저장하고 켜기");
         SetDlgItemTextW(h, IDC_UNINSTALL, L"지우기");
         SetDlgItemTextW(h, IDCANCEL, L"닫기");
@@ -749,6 +1116,17 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 10 || wp == 11) {
             KillTimer(h, wp);
             set_lamp(h, (int)(wp - 10), LAMP_OFF);
+        }
+        if (wp == 20) { // "업데이트 확인"을 누른 뒤 결과가 적힐 때까지 (막기 프로그램이 확인해요)
+            if (reg_get(L"UpdateChecked", 0) != g_upd_wait) {
+                KillTimer(h, 20);
+                show_upd_info(h);
+                EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
+            } else if (++g_upd_ticks > 60) {
+                KillTimer(h, 20);
+                SetDlgItemTextW(h, IDC_UPDINFO, L"응답이 없어요. 잠시 뒤에 다시 해 주세요.");
+                EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
+            }
         }
         return TRUE;
     case WM_SBG_BTN:
@@ -822,6 +1200,25 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             update_status(h, note);
             return TRUE;
         }
+        case IDC_AUTOUPD:
+            reg_set(L"AutoUpdate", IsDlgButtonChecked(h, IDC_AUTOUPD) == BST_CHECKED ? 1 : 0);
+            return TRUE;
+        case IDC_CHECKUPD: {
+            BYTE pub[64];
+            if (!sign_pub(SBG_SIGN_PUB, pub)) {
+                show_upd_info(h);
+            } else if (!is_installed() || !guard_running()) {
+                SetDlgItemTextW(h, IDC_UPDINFO, L"설치하고 켜 둔 뒤에 확인할 수 있어요 (켜져 있는 프로그램이 확인해요).");
+            } else {
+                g_upd_wait = reg_get(L"UpdateChecked", 0);
+                g_upd_ticks = 0;
+                signal_guard(EV_UPDATE);
+                SetDlgItemTextW(h, IDC_UPDINFO, L"새 버전을 확인하고 있어요…");
+                EnableWindow(GetDlgItem(h, IDC_CHECKUPD), FALSE);
+                SetTimer(h, 20, 1000, NULL);
+            }
+            return TRUE;
+        }
         case IDC_STOP:
             if (guard_running()) {
                 stop_guard_wait(2000);
@@ -867,6 +1264,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
 
     if (wcscmp(a1, L"--run") == 0) return run_guard();
     if (wcscmp(a1, L"--status") == 0) return guard_running() ? 0 : 1; // 0 = 돌고 있어요
+    if (wcscmp(a1, L"--verify-update") == 0) return verify_cli(argc, argv);
     if (wcscmp(a1, L"--stop") == 0) {
         stop_guard_wait(3000);
         return guard_running() ? 1 : 0;

@@ -26,7 +26,18 @@
 - 설치된 것보다 새 버전이면 설정 창이 뜨자마자 저절로 업데이트해요. 관리자 확인 창에서 **예**를 한 번 눌러 주세요.
 - 돌고 있는 예전 버전을 끄고, `Program Files` 의 exe 를 바꿔 넣고, 다시 켜요. 시간·막은 횟수 같은 설정은 그대로예요.
 - 버전은 exe 의 파일 버전으로 견줘요. 같은 버전이면 아무것도 하지 않고, 더 옛 버전이면 "설치된 버전이 더 새것이에요"라고 알려만 줘요.
-- 인터넷으로 새 버전을 확인하지는 않아요. 새 버전은 Releases(또는 Aurora 앱 보관함)에서 받아요.
+
+#### 저절로 업데이트 (서명 확인)
+
+설치해서 돌고 있으면 켜진 지 3분 뒤, 그 뒤로 하루에 한 번 GitHub 릴리스에서 새 버전을 확인해요. 설정 창의 **업데이트 확인**으로 바로 확인할 수도 있고, **저절로 업데이트** 체크를 끄면 하지 않아요. 결과(마지막 확인 시각·결과)는 설정 창에 보여요.
+
+1. `github.com/Sihyeon0123/Side-Button-Guard/releases/latest/download/update.txt` 를 받아요 (HTTPS 만, 4KB 까지).
+2. 이 저장소의 키로 서명한 것인지 확인해요 (ECDSA P-256, 공개 키는 exe 안의 `src/signkey.h`). 서명이 맞지 않으면 아무것도 받지 않아요.
+3. 지금보다 새 버전일 때만 그 버전의 exe 를 받아서, 서명에 적힌 SHA-256 과 파일 버전이 맞는지 다시 확인해요. 옛 버전으로 되돌리는 업데이트는 받지 않아요.
+4. 돌고 있는 exe 를 바꿔 넣고 다시 켜요. 관리자 확인 창은 뜨지 않아요 (이미 관리자 권한으로 돌고 있어요). 설정은 그대로예요.
+
+- 개인 키는 GitHub 시크릿 `SBG_SIGN_KEY` 에만 있어요. 저장소의 파일만 바뀌어서는 (또는 릴리스 파일만 바뀌어서는) 업데이트가 되지 않아요.
+- `signkey.h` 의 공개 키가 비어 있는 빌드는 저절로 업데이트하지 않아요.
 
 ### 지우기
 
@@ -70,9 +81,9 @@
 - 관리자 권한으로 켜지는 exe 는 관리자만 고칠 수 있는 `C:\Program Files\Side-Button-Guard` 에 두어요. 다른 프로그램이 일반 권한으로 바꿔치기해서 관리자 권한을 얻지 못하게 하려는 거예요.
   - 작업 등록용 XML 도 그 폴더에 잠깐 썼다가 지워요.
 - 관리자 단계(`--install`)는 SID 형식만 받고, 경로 같은 다른 값은 받지 않아요.
-- 설정은 `HKCU\Software\Side-Button-Guard` 에 숫자로만 저장해요 (`BackMs`, `ForwardMs`, `Installed`, `Elevated`, `Blocked`).
+- 설정은 `HKCU\Software\Side-Button-Guard` 에 숫자로만 저장해요 (`BackMs`, `ForwardMs`, `Installed`, `Elevated`, `Blocked`, `AutoUpdate`, `UpdateChecked`, `UpdateResult`, `UpdateVersion`).
 - 설정 창과 막기 프로그램은 이름 붙은 이벤트로만 "다시 읽기·끄기"를 주고받아요. 그 이벤트는 이 사용자·SYSTEM·관리자만 열 수 있어요.
-- 인터넷에 접속하지 않아요.
+- 인터넷은 자동 업데이트를 확인할 때만 `github.com`(과 GitHub 가 돌려보내는 다운로드 주소, HTTPS 만)에 접속해요. 받은 것은 서명과 SHA-256 을 확인한 뒤에만 써요. 아무것도 보내지 않아요 (사용 기록·식별 정보 없음).
 
 ## 명령줄 (스크립트·시험용)
 
@@ -85,6 +96,7 @@
 | `--install <SID>` | [관리자] 설치 + 작업 스케줄러 등록 |
 | `--remove-task` | [관리자] 작업 스케줄러에서만 빼기 |
 | `--uninstall` | [관리자] 모두 지우기 |
+| `--verify-update <update.txt> <exe> [공개 키]` | 서명·해시·버전 확인만 (0 통과, 20 읽기 실패, 21 서명, 22 해시, 23 버전, 24 키 없음) |
 
 ## 빌드
 
@@ -111,6 +123,22 @@ GitHub Actions(`.github/workflows/build.yml`)가 푸시할 때마다 다음을 �
 3. `main` 에 올라온 버전(`main.c` 의 `APP_VERSION`)의 릴리스가 아직 없으면 `v버전` 태그와 릴리스를 만들고 exe 를 붙여요. 버전을 올리지 않은 커밋은 건너뛰어요. 릴리스 설명에는 이전 릴리스 다음부터의 커밋 설명(제목·본문)을 모아 넣고(`scripts/release-notes.sh`), 앱 보관함의 바뀐 점에는 커밋 제목을 넣어요. GitHub 화면에서 `v*` 릴리스를 직접 만들어도 돼요 (그 릴리스에 exe 를 붙여요).
    - `APP_VERSION` 과 `app.rc` 의 버전이 다르거나, 태그가 `APP_VERSION` 과 다르면 빌드를 멈춰요.
 4. 새 릴리스를 만들면 Aurora 앱 보관함에도 Windows 앱으로 올려요. 저장소 시크릿에 `AURORA_URL`(예: `https://주소`)과 `AURORA_KEY`(앱 보관함 API 키, 올리기 권한)가 있어야 하고, 없으면 건너뛰어요. 같은 버전이 이미 있으면 그대로 둬요. 시크릿을 나중에 넣었다면 그 실행에서 `appstore` 작업만 다시 돌리면 돼요.
+5. 시크릿 `SBG_SIGN_KEY` 가 있으면 릴리스에 서명한 `update.txt` 도 붙여요 (자동 업데이트가 읽어요). 키가 `signkey.h` 의 공개 키와 짝이 아니면 멈춰요. 시크릿이 없으면 붙이지 않아요.
+   - 서명 확인은 버리는 시험 키로 윈도우에서 매번 시험해요 (맞는 것·서명 틀림·파일 다름·버전 다름).
+
+### 서명 키 만들기 (한 번만)
+
+윈도우 PowerShell 에서:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\make-sign-key.ps1
+```
+
+1. 개인 키는 화면에 보이지 않고 클립보드에만 들어가요. GitHub 저장소 → Settings → Secrets and variables → Actions → New repository secret 에 이름 `SBG_SIGN_KEY` 로 붙여 넣어요.
+2. 화면에 나온 공개 키(128자)를 `src/signkey.h` 의 `SBG_SIGN_PUB` 에 넣고 버전을 올려요.
+3. Enter 를 누르면 클립보드를 비워요. Win+V 클립보드 기록을 쓰면 거기서도 지워요.
+
+키를 바꾸면, 예전 키를 넣은 버전은 새 서명을 믿지 않아요. 새 공개 키를 넣은 버전을 한 번 받아서 실행하면 (위의 "새 버전 exe 실행" 업데이트) 그 뒤로 다시 저절로 돼요.
 
 ## 파일
 
@@ -121,4 +149,8 @@ GitHub Actions(`.github/workflows/build.yml`)가 푸시할 때마다 다음을 �
 | `tests/test_debounce.c` | 규칙 시험 |
 | `src/app.rc`, `app.manifest`, `app.ico` | 창 모양, 버전 정보, 아이콘 |
 | `src/icon.png` | 앱 보관함에 보내는 아이콘 |
+| `src/manifest.h`, `tests/test_manifest.c` | update.txt 읽기와 시험 |
+| `src/signkey.h` | 자동 업데이트 공개 키 |
+| `scripts/sign-update.py` | update.txt 서명 (Actions) |
+| `scripts/make-sign-key.ps1` | 서명 키 만들기 (윈도우) |
 | `build.sh` | 빌드·시험 |

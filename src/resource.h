@@ -14,3 +14,6 @@
 #define IDC_FWD_LAMP 112
 #define IDC_BACK_HIT 113
 #define IDC_FWD_HIT 114
+#define IDC_AUTOUPD 115
+#define IDC_CHECKUPD 116
+#define IDC_UPDINFO 117
