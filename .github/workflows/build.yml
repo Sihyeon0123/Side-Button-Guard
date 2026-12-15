@@ -13,8 +13,27 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      # main.c 의 APP_VERSION 과 app.rc 의 버전이 같아야 해요 (설정 창이 이 버전으로 업데이트를 판단해요)
+      - name: 버전 확인
+        id: ver
+        run: |
+          ver=$(sed -n 's/^#define APP_VERSION L"\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' src/main.c)
+          rc=$(sed -n 's/^FILEVERSION \([0-9]*\),\([0-9]*\),\([0-9]*\),0$/\1.\2.\3/p' src/app.rc)
+          fv=$(sed -n 's/.*"FileVersion", "\([^"]*\)".*/\1/p' src/app.rc)
+          if [ -z "$ver" ] || [ "$ver" != "$rc" ] || [ "$ver" != "$fv" ]; then
+            echo "::error::버전이 서로 달라요 (main.c APP_VERSION=$ver, app.rc FILEVERSION=$rc, FileVersion=$fv)"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$ver" ]; then
+            echo "::error::태그($GITHUB_REF_NAME)와 APP_VERSION(v$ver)이 달라요"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "버전 $ver"
       - name: mingw-w64 설치
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64
       - name: 떨림 막기 규칙 시험
@@ -91,39 +110,58 @@ jobs:
           if (Get-ScheduledTask -TaskName 'Side-Button-Guard' -ErrorAction SilentlyContinue) { throw "작업이 생겼어요" }
           Write-Host "거절 통과"
 
+  # main 에 올라온 버전(APP_VERSION)의 릴리스가 아직 없으면 태그·릴리스를 만들고 exe 를 붙여요.
+  # 버전을 올리지 않은 커밋은 건너뛰어요. GitHub 화면에서 v* 태그(릴리스)를 만들어도 돼요 — 그때는 그 릴리스에 붙여요.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     needs: [build, windows-smoke]
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 이전 태그부터의 커밋 설명을 릴리스에 넣으려고 기록을 모두 받아요
       - uses: actions/download-artifact@v4
         with:
           name: Side-Button-Guard
       - name: 릴리스 만들기
+        id: rel
         env:
           GH_TOKEN: ${{ github.token }}
-        # GitHub 화면에서 릴리스를 먼저 만들었으면 (태그도 같이 생겨요) 그 릴리스에 파일만 붙여요
+          VER: ${{ needs.build.outputs.version }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
-              --repo "$GITHUB_REPOSITORY" --clobber
+          tag="v$VER"
+          files="Side-Button-Guard.exe Side-Button-Guard.exe.sha256"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$GITHUB_REF_TYPE" != tag ]; then
+              echo "::notice::$tag 릴리스가 이미 있어서 건너뛰었어요 (APP_VERSION 을 올리면 새 릴리스를 만들어요)"
+              exit 0
+            fi
+            gh release upload "$tag" $files --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" Side-Button-Guard.exe Side-Button-Guard.exe.sha256 \
-              --repo "$GITHUB_REPOSITORY" --title "Side Button Guard $GITHUB_REF_NAME" \
-              --notes "Side-Button-Guard.exe 를 받아서 실행하세요. 자세한 사용법은 README 를 봐 주세요."
+            ./scripts/release-notes.sh "$GITHUB_SHA" > notes.md # 이전 릴리스 다음부터의 커밋 설명
+            gh release create "$tag" $files --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Side Button Guard $tag" --notes-file notes.md
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-  # Aurora 앱 보관함에 새 버전을 올려요 (Windows 앱).
+  # Aurora 앱 보관함에 새 버전을 올려요 (Windows 앱). 릴리스를 새로 만들었거나 붙였을 때만 돌아요.
   # 저장소 Settings → Secrets and variables → Actions 에 AURORA_URL(예: https://주소)과
   # AURORA_KEY(앱 보관함 API 키, 올리기 권한)를 넣어 두면 돌고, 없으면 건너뛰어요.
   appstore:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, windows-smoke]
+    if: needs.release.outputs.tag != ''
+    needs: [release]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: Side-Button-Guard
@@ -132,12 +170,14 @@ jobs:
         env:
           AURORA_URL: ${{ secrets.AURORA_URL }}
           AURORA_KEY: ${{ secrets.AURORA_KEY }}
+          TAG: ${{ needs.release.outputs.tag }}
         run: |
           if [ -z "$AURORA_URL" ] || [ -z "$AURORA_KEY" ]; then
             echo "::notice::AURORA_URL·AURORA_KEY 시크릿이 없어서 앱 보관함 올리기를 건너뛰었어요"
             exit 0
           fi
-          ver="${GITHUB_REF_NAME#v}"
+          ver="${TAG#v}"
+          notes=$(./scripts/release-notes.sh "$GITHUB_SHA" --short | head -n 30) # 바뀐 점 (커밋 제목들, 30줄까지)
           code=$(curl -sS -o res.json -w '%{http_code}' -H "Authorization: Bearer $AURORA_KEY" \
             -F file=@dist/Side-Button-Guard.exe \
             -F icon=@src/icon.png \
@@ -146,7 +186,7 @@ jobs:
             --form-string "package=side-button-guard" \
             --form-string "name=Side Button Guard" \
             --form-string "desc=마우스 사이드 버튼(앞으로·뒤로)이 한 번 눌렀는데 두 번 눌리는 떨림을 막아 줘요. 로그인할 때 저절로 켜지고 트레이 아이콘 없이 조용히 돌아요." \
-            --form-string "notes=Side Button Guard $GITHUB_REF_NAME" \
+            --form-string "notes=$notes" \
             "${AURORA_URL%/}/api/apps/appstore/remote/publish")
           if [ "$code" = 409 ]; then
             echo "::notice::앱 보관함에 $ver 가 이미 있어요"
