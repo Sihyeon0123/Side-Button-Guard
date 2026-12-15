@@ -1002,25 +1002,61 @@ static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
     }
 }
 
-// 램프는 원을 직접 그려요 (글자 ●보다 크고 또렷하게, 화면 배율을 따라 커져요)
+// 램프는 원을 직접 그려요. GDI 의 Ellipse 는 가장자리가 계단처럼 깨져서, 한 칸을 4×4 로 나눠 원이 덮는 만큼
+// 섞어 칠해요 (매끈한 가장자리). 켜지면 둘레에 옅은 빛(25%)을 두르고, 화면 배율을 따라 커져요.
+static COLORREF mix(COLORREF a, COLORREF b, float t) {
+    return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t + 0.5f), (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t + 0.5f),
+               (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t + 0.5f));
+}
+
+static float cover(float px, float py, float cx, float cy, float r) {
+    int in = 0;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            float dx = px + (sx + 0.5f) / 4 - cx, dy = py + (sy + 0.5f) / 4 - cy;
+            if (dx * dx + dy * dy <= r * r) in++;
+        }
+    return in / 16.0f;
+}
+
 static void draw_lamp(const DRAWITEMSTRUCT *d) {
     int id = (int)d->CtlID;
     if (id != IDC_BACK_LAMP && id != IDC_FWD_LAMP) return;
     int st = g_lamp[id == IDC_BACK_LAMP ? 0 : 1];
-    COLORREF fill = st == LAMP_PASS ? RGB(22, 163, 74) : st == LAMP_DROP ? RGB(220, 38, 38) : st == LAMP_OTHER ? RGB(37, 99, 235) : RGB(203, 213, 225);
-    COLORREF edge = st == LAMP_PASS ? RGB(21, 128, 61) : st == LAMP_DROP ? RGB(185, 28, 28) : st == LAMP_OTHER ? RGB(29, 78, 216) : RGB(148, 163, 184);
+    COLORREF fill = st == LAMP_PASS ? RGB(34, 197, 94) : st == LAMP_DROP ? RGB(239, 68, 68) : st == LAMP_OTHER ? RGB(59, 130, 246) : RGB(203, 213, 225);
+    COLORREF bg = GetSysColor(COLOR_3DFACE);
     RECT r = d->rcItem;
-    FillRect(d->hDC, &r, GetSysColorBrush(COLOR_3DFACE));
-    int w = r.right - r.left, h = r.bottom - r.top, n = (w < h ? w : h) - 2;
-    int x = r.left + (w - n) / 2, y = r.top + (h - n) / 2;
-    HBRUSH br = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, n >= 20 ? 2 : 1, edge);
-    HGDIOBJ ob = SelectObject(d->hDC, br), op = SelectObject(d->hDC, pen);
-    Ellipse(d->hDC, x, y, x + n, y + n);
-    SelectObject(d->hDC, ob);
-    SelectObject(d->hDC, op);
-    DeleteObject(br);
-    DeleteObject(pen);
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    DWORD *px = NULL;
+    HBITMAP bm = CreateDIBSection(d->hDC, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    if (!bm || !px) {
+        if (bm) DeleteObject(bm);
+        FillRect(d->hDC, &r, GetSysColorBrush(COLOR_3DFACE));
+        return;
+    }
+    int n = w < h ? w : h;
+    float cx = w / 2.0f, cy = h / 2.0f, rd = n * 0.27f, rh = n * 0.46f;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            COLORREF c = bg;
+            if (st != LAMP_OFF) c = mix(c, fill, cover((float)x, (float)y, cx, cy, rh) * 0.25f);
+            c = mix(c, fill, cover((float)x, (float)y, cx, cy, rd));
+            px[y * w + x] = (DWORD)GetRValue(c) << 16 | (DWORD)GetGValue(c) << 8 | GetBValue(c);
+        }
+    HDC mem = CreateCompatibleDC(d->hDC);
+    HGDIOBJ old = SelectObject(mem, bm);
+    BitBlt(d->hDC, r.left, r.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    DeleteObject(bm);
 }
 
 // 자동 업데이트 줄: 마지막 확인 결과
