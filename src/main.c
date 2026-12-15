@@ -47,7 +47,7 @@
 #include "resource.h"
 #include "signkey.h"
 
-#define APP_VERSION L"1.0.4"
+#define APP_VERSION L"1.0.5"
 #define APP_TITLE L"Side Button Guard"
 #define APP_DIR L"Side-Button-Guard"
 #define EXE_NAME L"Side-Button-Guard.exe"
