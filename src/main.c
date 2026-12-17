@@ -15,7 +15,7 @@
 //   서명(ECDSA P-256, 공개 키는 signkey.h)·exe 의 SHA-256·파일 버전이 모두 맞고 지금보다 높은 버전일 때만
 //   관리자만 고칠 수 있는 설치 폴더에 받아 바꿔 넣고 다시 켜요. 마우스 훅과는 다른 스레드에서 해요.
 //
-// 설정은 HKCU\Software\Side-Button-Guard 에 숫자로만 (BackMs, ForwardMs, Installed, Elevated, Blocked,
+// 설정은 HKCU\Software\Side-Button-Guard 에 숫자로만 (BackMs, ForwardMs, LeftMs, RightMs, Installed, Elevated, Blocked,
 //   AutoUpdate, UpdateChecked, UpdateResult, UpdateVersion)
 // 막기를 하는 프로세스와 설정 창은 따로예요. 설정 창은 이름 붙은 이벤트로 "다시 읽기"·"끄기"를 알려요.
 
@@ -71,7 +71,9 @@
 
 #define DEFAULT_BACK_MS 200
 #define DEFAULT_FWD_MS 0
+#define DEFAULT_CLICK_MS 0 // 왼쪽·오른쪽 클릭은 처음에 막지 않아요 (게임의 빠른 연타를 막으면 안 돼요)
 #define MAX_MS 1000
+#define MAX_CLICK_MS 80 // 클릭은 빠른 더블클릭(보통 100ms 넘음)을 막지 않게 짧게만
 
 // 관리자 단계에서 돌려주는 값 (설정 창이 알림 문구를 고를 때 써요)
 enum { RC_OK = 0, RC_BAD_ARGS = 10, RC_NO_DIR, RC_COPY, RC_XML, RC_TASK, RC_CANCELLED = 1223, RC_ELEVATE_FAIL = 99 };
@@ -87,6 +89,16 @@ static DWORD reg_get(const wchar_t *name, DWORD def) {
 static void reg_set(const wchar_t *name, DWORD v) { RegSetKeyValueW(HKEY_CURRENT_USER, REG_KEY, name, REG_DWORD, &v, sizeof v); }
 
 static DWORD clamp_ms(DWORD v) { return v > MAX_MS ? MAX_MS : v; }
+static DWORD clamp_click(DWORD v) { return v > MAX_CLICK_MS ? MAX_CLICK_MS : v; }
+
+// 막는 버튼: 0 뒤로가기(XBUTTON1) · 1 앞으로가기(XBUTTON2) · 2 왼쪽 클릭 · 3 오른쪽 클릭
+#define BTN_COUNT 4
+static const wchar_t *const BTN_REG[BTN_COUNT] = {L"BackMs", L"ForwardMs", L"LeftMs", L"RightMs"};
+static const DWORD BTN_DEF[BTN_COUNT] = {DEFAULT_BACK_MS, DEFAULT_FWD_MS, DEFAULT_CLICK_MS, DEFAULT_CLICK_MS};
+static DWORD btn_ms(int i) {
+    DWORD v = reg_get(BTN_REG[i], BTN_DEF[i]);
+    return i >= 2 ? clamp_click(v) : clamp_ms(v);
+}
 
 // ---------- 공통 도우미 ----------
 
@@ -210,28 +222,50 @@ static BOOL file_exists(const wchar_t *p) {
 
 // ---------- 막기 (--run) ----------
 
-static volatile LONG g_ms[2] = {DEFAULT_BACK_MS, DEFAULT_FWD_MS};
-static sbg_btn g_btn[2];
+static volatile LONG g_ms[BTN_COUNT] = {DEFAULT_BACK_MS, DEFAULT_FWD_MS, DEFAULT_CLICK_MS, DEFAULT_CLICK_MS};
+static sbg_btn g_btn[BTN_COUNT];
 static volatile LONG g_blocked;
 static HHOOK g_hook;
 
 static void load_settings(void) {
-    InterlockedExchange(&g_ms[0], (LONG)clamp_ms(reg_get(L"BackMs", DEFAULT_BACK_MS)));
-    InterlockedExchange(&g_ms[1], (LONG)clamp_ms(reg_get(L"ForwardMs", DEFAULT_FWD_MS)));
+    for (int i = 0; i < BTN_COUNT; i++) InterlockedExchange(&g_ms[i], (LONG)btn_ms(i));
+}
+
+// 마우스 메시지 → 버튼 번호 (막지 않는 메시지는 -1). down 에 누름인지 알려 줘요
+static int btn_of(WPARAM wp, const MSLLHOOKSTRUCT *m, BOOL *down) {
+    switch (wp) {
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP: {
+        WORD which = HIWORD(m->mouseData);
+        if (which != XBUTTON1 && which != XBUTTON2) return -1;
+        *down = wp == WM_XBUTTONDOWN;
+        return which == XBUTTON1 ? 0 : 1;
+    }
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+        *down = wp == WM_LBUTTONDOWN;
+        return 2;
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+        *down = wp == WM_RBUTTONDOWN;
+        return 3;
+    }
+    return -1;
 }
 
 // 마우스 입력마다 불려요. 빨리 돌아가야 해요 (오래 걸리면 윈도우가 훅을 몰래 떼어 버려요)
+//   누름을 버리기만 해요 — 입력을 새로 만들어 보내지(SendInput) 않고, 다른 프로그램을 들여다보지 않아요
 static LRESULT CALLBACK mouse_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP)) {
+    if (code == HC_ACTION && wp != WM_MOUSEMOVE) {
         const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
-        WORD which = HIWORD(m->mouseData);
-        // 다른 프로그램이 만들어 낸 입력은 건드리지 않아요
-        if (!(m->flags & LLMHF_INJECTED) && (which == XBUTTON1 || which == XBUTTON2)) {
-            int i = which == XBUTTON1 ? 0 : 1;
+        BOOL down = FALSE;
+        int i = btn_of(wp, m, &down);
+        // 다른 프로그램이 만들어 낸 입력은 건드리지 않아요. 막지 않는 버튼(0ms)은 기록만 해요
+        if (i >= 0 && !(m->flags & LLMHF_INJECTED)) {
             uint32_t now = m->time ? m->time : GetTickCount();
-            BOOL drop = wp == WM_XBUTTONDOWN ? sbg_down(&g_btn[i], now, (uint32_t)g_ms[i]) : sbg_up(&g_btn[i], now);
+            BOOL drop = down ? sbg_down(&g_btn[i], now, (uint32_t)g_ms[i]) : sbg_up(&g_btn[i], now);
             if (drop) {
-                if (wp == WM_XBUTTONDOWN) InterlockedIncrement(&g_blocked);
+                if (down) InterlockedIncrement(&g_blocked);
                 return 1;
             }
         }
@@ -258,6 +292,8 @@ static void save_count(void) {
 
 #define WM_GUARD_SWAP (WM_APP + 10)
 static void update_start(BOOL forced);
+static void note_updated(HWND h);
+static void note_remove(HWND h);
 static void update_swap(void);
 static void update_cleanup(void);
 
@@ -266,6 +302,7 @@ static LRESULT CALLBACK guard_wnd(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) save_count();
         if (wp == 2) hook_on(); // 혹시 윈도우가 떼어 냈을 때를 대비해 10분마다 다시 걸어요
+        if (wp == 4) note_remove(h); // 업데이트 알림을 잠깐 보여 준 뒤 치워요
         if (wp == 3) {          // 켜고 3분 뒤 한 번, 그다음은 하루에 한 번 새 버전을 확인해요
             SetTimer(h, 3, 24 * 60 * 60 * 1000, NULL);
             update_cleanup();
@@ -336,6 +373,7 @@ static int run_guard(void) {
     SetTimer(h, 3, 3 * 60 * 1000, NULL);
     hook_on();
     if (!g_hook) return 3;
+    if (wcsstr(GetCommandLineW(), L"--after-update")) note_updated(h); // 저절로 업데이트한 뒤 다시 켜졌어요
 
     for (;;) {
         DWORD r = MsgWaitForMultipleObjectsEx(3, ev, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -356,6 +394,7 @@ static int run_guard(void) {
         }
     }
 done:
+    note_remove(h);
     if (g_hook) UnhookWindowsHookEx(g_hook);
     save_count();
     CloseHandle(g_mtx);
@@ -498,6 +537,10 @@ static int do_uninstall(void) {
 
 static const DWORD MS_CHOICES[] = {0, 50, 80, 100, 150, 200, 250, 300, 400, 500};
 #define MS_COUNT (sizeof MS_CHOICES / sizeof MS_CHOICES[0])
+// 클릭은 스위치 떨림(보통 수십 ms)만 막게 짧은 시간만 골라요
+static const DWORD CLICK_CHOICES[] = {0, 20, 30, 40, 50, 60, 80};
+#define CLICK_COUNT (sizeof CLICK_CHOICES / sizeof CLICK_CHOICES[0])
+
 
 static DWORD elevate(HWND owner, const wchar_t *args) {
     wchar_t self[MAX_PATH];
@@ -826,6 +869,54 @@ static void update_swap(void) {
     ExitProcess(0);
 }
 
+// ---------- 백그라운드에서 업데이트했을 때 작은 알림 ----------
+// 설정 창이 열려 있으면 그 창이 알려 주니까 띄우지 않아요. 알림 영역 아이콘은 알림을 띄우는 15초 동안만 두고 치워요
+//   (평소에는 아이콘이 없어요). 전체 화면 게임 중에는 윈도우가 알림을 조용히 넘겨요
+
+static BOOL CALLBACK find_settings(HWND w, LPARAM lp) {
+    wchar_t cls[16], title[64];
+    if (GetClassNameW(w, cls, 16) && wcscmp(cls, L"#32770") == 0 && GetWindowTextW(w, title, 64) && wcsncmp(title, APP_TITLE L" ", wcslen(APP_TITLE) + 1) == 0) {
+        *(BOOL *)lp = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL g_note_on;
+
+static void note_updated(HWND h) {
+    if (reg_get(L"UpdateResult", UPD_NONE) != UPD_UPDATED) return;
+    BOOL open = FALSE;
+    EnumWindows(find_settings, (LPARAM)&open);
+    if (open) return;
+    NOTIFYICONDATAW n = {0};
+    n.cbSize = sizeof n;
+    n.hWnd = h;
+    n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+    n.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    wcscpy(n.szTip, APP_TITLE);
+    wcscpy(n.szInfoTitle, APP_TITLE);
+    swprintf(n.szInfo, sizeof n.szInfo / sizeof n.szInfo[0], L"%ls 로 업데이트했어요. 설정은 그대로예요.", APP_VERSION);
+    n.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    if (Shell_NotifyIconW(NIM_ADD, &n)) {
+        g_note_on = TRUE;
+        SetTimer(h, 4, 15 * 1000, NULL);
+    }
+    if (n.hIcon) DestroyIcon(n.hIcon);
+}
+
+static void note_remove(HWND h) {
+    KillTimer(h, 4);
+    if (!g_note_on) return;
+    NOTIFYICONDATAW n = {0};
+    n.cbSize = sizeof n;
+    n.hWnd = h;
+    n.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &n);
+    g_note_on = FALSE;
+}
+
 static BOOL is_installed(void) {
     wchar_t exe[MAX_PATH];
     return reg_get(L"Installed", 0) && installed_exe(exe, MAX_PATH) && file_exists(exe);
@@ -853,16 +944,18 @@ static void start_guard(void) {
     }
 }
 
-static void fill_combo(HWND c, DWORD cur) {
+static void fill_combo(HWND c, DWORD cur, BOOL click) {
+    const DWORD *ch = click ? CLICK_CHOICES : MS_CHOICES;
+    size_t n = click ? CLICK_COUNT : MS_COUNT;
     int sel = -1;
-    for (size_t i = 0; i < MS_COUNT; i++) {
+    for (size_t i = 0; i < n; i++) {
         wchar_t t[32];
-        if (MS_CHOICES[i] == 0)
+        if (ch[i] == 0)
             wcscpy(t, L"막지 않기");
         else
-            swprintf(t, 32, L"%lu ms", (unsigned long)MS_CHOICES[i]);
+            swprintf(t, 32, L"%lu ms", (unsigned long)ch[i]);
         SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
-        if (MS_CHOICES[i] == cur) sel = (int)i;
+        if (ch[i] == cur) sel = (int)i;
     }
     if (sel < 0) { // 목록에 없는 값 (직접 고친 레지스트리)도 보여 줘요
         wchar_t t[32];
@@ -870,7 +963,7 @@ static void fill_combo(HWND c, DWORD cur) {
         sel = (int)SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)t);
         SendMessageW(c, CB_SETITEMDATA, sel, cur);
     }
-    for (size_t i = 0; i < MS_COUNT; i++) SendMessageW(c, CB_SETITEMDATA, i, MS_CHOICES[i]);
+    for (size_t i = 0; i < n; i++) SendMessageW(c, CB_SETITEMDATA, i, ch[i]);
     SendMessageW(c, CB_SETCURSEL, sel, 0);
 }
 
@@ -972,24 +1065,27 @@ static int verify_cli(int argc, wchar_t **argv) {
 #define WM_SBG_BTN (WM_APP + 1)
 #define WM_SBG_UPDATE (WM_APP + 2)
 #define WM_SBG_KEY (WM_APP + 3)
-#define BTN_DOWN 2
-#define BTN_INJECTED 4
+#define BTN_DOWN 4
+#define BTN_INJECTED 8
+static const int LAMP_ID[BTN_COUNT] = {IDC_BACK_LAMP, IDC_FWD_LAMP, IDC_LEFT_LAMP, IDC_RIGHT_LAMP};
+static const int HIT_ID[BTN_COUNT] = {IDC_BACK_HIT, IDC_FWD_HIT, IDC_LEFT_HIT, IDC_RIGHT_HIT};
+static const int COMBO_ID[BTN_COUNT] = {IDC_BACK, IDC_FWD, IDC_LEFT, IDC_RIGHT};
 static ULONGLONG g_upd_from, g_upd_to; // 저절로 업데이트할 때 (설치된 버전 → 이 exe 의 버전)
 enum { LAMP_OFF, LAMP_PASS, LAMP_DROP, LAMP_OTHER };
 
 static HWND g_dlg;
 static HHOOK g_lamp_hook, g_key_hook;
-static sbg_btn g_pv[2];  // 0 뒤로가기(XBUTTON1) · 1 앞으로가기(XBUTTON2)
-static int g_lamp[2];
-static unsigned g_hits[2], g_drops[2];
+static sbg_btn g_pv[BTN_COUNT]; // 버튼 번호는 막기와 같아요 (BTN_REG)
+static int g_lamp[BTN_COUNT];
+static unsigned g_hits[BTN_COUNT], g_drops[BTN_COUNT];
 
 static LRESULT CALLBACK lamp_proc(int code, WPARAM wp, LPARAM lp) {
-    if (code == HC_ACTION && g_dlg && (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP)) {
+    if (code == HC_ACTION && g_dlg && wp != WM_MOUSEMOVE) {
         const MSLLHOOKSTRUCT *m = (const MSLLHOOKSTRUCT *)lp;
-        WORD which = HIWORD(m->mouseData);
-        if (which == XBUTTON1 || which == XBUTTON2)
-            PostMessageW(g_dlg, WM_SBG_BTN, (which == XBUTTON1 ? 0 : 1) | (wp == WM_XBUTTONDOWN ? BTN_DOWN : 0) | ((m->flags & LLMHF_INJECTED) ? BTN_INJECTED : 0),
-                         (LPARAM)(m->time ? m->time : GetTickCount()));
+        BOOL down = FALSE;
+        int i = btn_of(wp, m, &down);
+        if (i >= 0)
+            PostMessageW(g_dlg, WM_SBG_BTN, (WPARAM)i | (down ? BTN_DOWN : 0) | ((m->flags & LLMHF_INJECTED) ? BTN_INJECTED : 0), (LPARAM)(m->time ? m->time : GetTickCount()));
     }
     return CallNextHookEx(NULL, code, wp, lp);
 }
@@ -1018,7 +1114,7 @@ static void lamp_hook_on(void) {
 
 static void set_lamp(HWND h, int i, int st) {
     g_lamp[i] = st;
-    InvalidateRect(GetDlgItem(h, i == 0 ? IDC_BACK_LAMP : IDC_FWD_LAMP), NULL, TRUE);
+    InvalidateRect(GetDlgItem(h, LAMP_ID[i]), NULL, TRUE);
 }
 
 static void show_hits(HWND h, int i) {
@@ -1027,7 +1123,7 @@ static void show_hits(HWND h, int i) {
         swprintf(t, 64, L"%u번 · 막음 %u", g_hits[i], g_drops[i]);
     else
         swprintf(t, 64, L"%u번", g_hits[i]);
-    SetDlgItemTextW(h, i == 0 ? IDC_BACK_HIT : IDC_FWD_HIT, t);
+    SetDlgItemTextW(h, HIT_ID[i], t);
 }
 
 static void lamp_other(HWND h, int i, BOOL down, const wchar_t *why) {
@@ -1048,7 +1144,7 @@ static void on_side_key(HWND h, WPARAM wp) {
 }
 
 static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
-    int i = (int)(wp & 1);
+    int i = (int)(wp & 3);
     uint32_t now = (uint32_t)lp;
     if (wp & BTN_INJECTED) { // 막기도 이런 누름은 건드리지 않아요 (mouse_proc)
         lamp_other(h, i, (wp & BTN_DOWN) != 0,
@@ -1056,7 +1152,7 @@ static void on_side_button(HWND h, WPARAM wp, LPARAM lp) {
         return;
     }
     if (wp & BTN_DOWN) {
-        DWORD ms = combo_ms(GetDlgItem(h, i == 0 ? IDC_BACK : IDC_FWD));
+        DWORD ms = combo_ms(GetDlgItem(h, COMBO_ID[i]));
         g_hits[i]++;
         if (sbg_down(&g_pv[i], now, ms)) {
             g_drops[i]++;
@@ -1092,8 +1188,11 @@ static float cover(float px, float py, float cx, float cy, float r) {
 
 static void draw_lamp(const DRAWITEMSTRUCT *d) {
     int id = (int)d->CtlID;
-    if (id != IDC_BACK_LAMP && id != IDC_FWD_LAMP) return;
-    int st = g_lamp[id == IDC_BACK_LAMP ? 0 : 1];
+    int li = -1;
+    for (int i = 0; i < BTN_COUNT; i++)
+        if (LAMP_ID[i] == id) li = i;
+    if (li < 0) return;
+    int st = g_lamp[li];
     COLORREF fill = st == LAMP_PASS ? RGB(34, 197, 94) : st == LAMP_DROP ? RGB(239, 68, 68) : st == LAMP_OTHER ? RGB(59, 130, 246) : RGB(203, 213, 225);
     COLORREF bg = GetSysColor(COLOR_3DFACE);
     RECT r = d->rcItem;
@@ -1169,7 +1268,8 @@ static void show_upd_info(HWND h) {
 }
 
 static DWORD g_upd_ticks, g_upd_seen;
-static BOOL g_upd_asked; // "업데이트 확인"을 눌러서 기다리는 중
+static BOOL g_upd_asked;         // "업데이트 확인"을 눌러서 기다리는 중
+static ULONGLONG g_upd_asked_at; // "업데이트 확인"을 누른 때
 
 // 업데이트가 끝나면: 알리고, 이 설정 창을 새 버전으로 다시 열어요 (이 창은 예전 exe 로 떠 있어서)
 static void upd_done(HWND h) {
@@ -1191,14 +1291,25 @@ static void upd_done(HWND h) {
     show_upd_info(h);
 }
 
+// 진행률을 모르는 동안(확인 중)은 좌우로 흐르는 막대, 받는 중에는 채워지는 막대로 보여 줘요
+static void bar_flow(HWND bar, BOOL flow) {
+    LONG_PTR st = GetWindowLongPtrW(bar, GWL_STYLE);
+    if (((st & PBS_MARQUEE) != 0) == flow) return;
+    SetWindowLongPtrW(bar, GWL_STYLE, flow ? (st | PBS_MARQUEE) : (st & ~(LONG_PTR)PBS_MARQUEE));
+    SendMessageW(bar, PBM_SETMARQUEE, flow, 30);
+    if (!flow) SendMessageW(bar, PBM_SETRANGE32, 0, 100);
+}
+
 // 막기 프로그램이 확인·받기·바꿔 넣기를 하는 동안 막대로 보여 줘요 (0.3초마다)
 static void upd_tick(HWND h) {
     HWND bar = GetDlgItem(h, IDC_UPDPROG);
     DWORD st = guard_running() ? reg_get(L"UpdateStage", 0) : 0, stage = st >> 8, pct = st & 0xFF;
     DWORD checked = reg_get(L"UpdateChecked", 0);
     if (checked != g_upd_seen) { // 결과가 새로 적혔어요
+        if (g_upd_asked && GetTickCount64() - g_upd_asked_at < 1000) return; // 눌렀으면 흐르는 막대를 1초는 보여 줘요 (금방 끝나도 확인한 게 보이게)
         g_upd_seen = checked;
         g_upd_asked = FALSE;
+        bar_flow(bar, FALSE);
         ShowWindow(bar, SW_HIDE);
         EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
         if (reg_get(L"UpdateResult", UPD_NONE) == UPD_UPDATED) {
@@ -1219,14 +1330,22 @@ static void upd_tick(HWND h) {
         else
             wcscpy(t, L"서명을 확인하고 새 버전으로 바꿔 넣고 있어요…");
         SetDlgItemTextW(h, IDC_UPDINFO, t);
-        SendMessageW(bar, PBM_SETPOS, stage == STAGE_CHECK ? 0 : stage == STAGE_INSTALL ? 100 : pct, 0);
+        bar_flow(bar, stage == STAGE_CHECK);
+        if (stage != STAGE_CHECK) SendMessageW(bar, PBM_SETPOS, stage == STAGE_INSTALL ? 100 : pct, 0);
         ShowWindow(bar, SW_SHOW);
         EnableWindow(GetDlgItem(h, IDC_CHECKUPD), FALSE);
         return;
     }
-    ShowWindow(bar, SW_HIDE);
-    if (g_upd_asked && ++g_upd_ticks > 200) { // 눌렀는데 1분 동안 아무 일이 없어요
+    if (!g_upd_asked) { // 하는 일이 없어요
+        bar_flow(bar, FALSE);
+        ShowWindow(bar, SW_HIDE);
+        return;
+    }
+    // 눌렀는데 아직 막기 프로그램이 시작하지 않았어요: 흐르는 막대를 그대로 둬요
+    if (++g_upd_ticks > 200) { // 1분 동안 아무 일이 없어요
         g_upd_asked = FALSE;
+        bar_flow(bar, FALSE);
+        ShowWindow(bar, SW_HIDE);
         SetDlgItemTextW(h, IDC_UPDINFO, L"응답이 없어요. 잠시 뒤에 다시 해 주세요.");
         EnableWindow(GetDlgItem(h, IDC_CHECKUPD), TRUE);
     }
@@ -1241,9 +1360,10 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowTextW(h, APP_TITLE L" " APP_VERSION);
         SetDlgItemTextW(h, IDC_FWD_LABEL, L"앞으로가기 버튼");
         SetDlgItemTextW(h, IDC_BACK_LABEL, L"뒤로가기 버튼");
-        show_hits(h, 0);
-        show_hits(h, 1);
-        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 보통 200ms 면 막혀요. 사이드 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음 · 파랑 막을 수 없는 누름).");
+        SetDlgItemTextW(h, IDC_LEFT_LABEL, L"왼쪽 클릭");
+        SetDlgItemTextW(h, IDC_RIGHT_LABEL, L"오른쪽 클릭");
+        for (int i = 0; i < BTN_COUNT; i++) show_hits(h, i);
+        SetDlgItemTextW(h, IDC_HELPTEXT, L"한 번 누르면 고른 시간 동안 다시 들어오는 누름을 무시해요. 사이드 버튼은 보통 200ms, 클릭이 두 번 눌릴 때는 30~50ms 면 막혀요. 버튼을 누르면 앞의 불이 켜져요 (초록 들어감 · 빨강 막음 · 파랑 막을 수 없는 누름).");
         SetDlgItemTextW(h, IDC_AUTOSTART, L"로그인할 때 저절로 켜기 (아이콘 없이 조용히, 관리자 권한 창에서도 막아요 · 처음 한 번 관리자 확인)");
         SetDlgItemTextW(h, IDC_AUTOUPD, L"새 버전이 나오면 저절로 업데이트 (서명을 확인해요)");
         SetDlgItemTextW(h, IDC_CHECKUPD, L"업데이트 확인");
@@ -1256,8 +1376,7 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetDlgItemTextW(h, IDOK, L"저장하고 켜기");
         SetDlgItemTextW(h, IDC_UNINSTALL, L"지우기");
         SetDlgItemTextW(h, IDCANCEL, L"닫기");
-        fill_combo(GetDlgItem(h, IDC_BACK), clamp_ms(reg_get(L"BackMs", DEFAULT_BACK_MS)));
-        fill_combo(GetDlgItem(h, IDC_FWD), clamp_ms(reg_get(L"ForwardMs", DEFAULT_FWD_MS)));
+        for (int i = 0; i < BTN_COUNT; i++) fill_combo(GetDlgItem(h, COMBO_ID[i]), btn_ms(i), i >= 2);
         // 처음이면 저절로 켜기를 켜 둔 채로 보여 줘요
         BOOL first = reg_get(L"BackMs", 0xFFFFFFFF) == 0xFFFFFFFF;
         CheckDlgButton(h, IDC_AUTOSTART, (is_installed() || first) ? BST_CHECKED : BST_UNCHECKED);
@@ -1288,7 +1407,7 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 1) update_status(h, NULL);
         if (wp == 2) lamp_hook_on();
-        if (wp == 10 || wp == 11) {
+        if (wp >= 10 && wp < 10 + BTN_COUNT) {
             KillTimer(h, wp);
             set_lamp(h, (int)(wp - 10), LAMP_OFF);
         }
@@ -1331,8 +1450,7 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDOK: {
-            reg_set(L"BackMs", combo_ms(GetDlgItem(h, IDC_BACK)));
-            reg_set(L"ForwardMs", combo_ms(GetDlgItem(h, IDC_FWD)));
+            for (int i = 0; i < BTN_COUNT; i++) reg_set(BTN_REG[i], i >= 2 ? clamp_click(combo_ms(GetDlgItem(h, COMBO_ID[i]))) : combo_ms(GetDlgItem(h, COMBO_ID[i])));
             const wchar_t *note = L"저장했어요.";
             BOOL want = IsDlgButtonChecked(h, IDC_AUTOSTART) == BST_CHECKED, have = is_installed();
             if (want && !have) {
@@ -1377,9 +1495,12 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 g_upd_ticks = 0;
                 g_upd_asked = TRUE;
+                g_upd_asked_at = GetTickCount64();
                 signal_guard(EV_UPDATE);
                 SetDlgItemTextW(h, IDC_UPDINFO, L"새 버전을 확인하고 있어요…");
                 EnableWindow(GetDlgItem(h, IDC_CHECKUPD), FALSE);
+                bar_flow(GetDlgItem(h, IDC_UPDPROG), TRUE);
+                ShowWindow(GetDlgItem(h, IDC_UPDPROG), SW_SHOW);
             }
             return TRUE;
         }
